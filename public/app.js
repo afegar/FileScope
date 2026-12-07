@@ -1,0 +1,4587 @@
+'use strict';
+
+/* ---------------------------------------------------------------------------
+ * FileScope 前端：总览 / 目录树图 / 文件表 / 实时变化
+ * ------------------------------------------------------------------------- */
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+const state = {
+  status: null,
+  path: '',
+  listing: null,
+  sortKey: 'size',
+  sortDir: -1,
+  scope: 'local',
+  feed: [],
+  reqToken: 0,
+  lastAutoRefresh: 0,
+  lastTableHtml: '',
+  lastDriveHtml: '',
+  feedInitialized: false,
+  searchTimer: null,
+  chartItems: [],
+  modalKind: null,
+  autostart: null,
+  view3d: false,
+  viewNeural: false,
+  network: null,
+  processes: null,
+  memory: null,
+  lastAlertPid: null,
+  lastProcAt: 0,
+  usbFiles: {
+    letter: '',
+    page: 1,
+    pageSize: 50,
+    q: '',
+    total: 0,
+    items: [],
+    token: 0,
+    state: '',
+    renderedSig: '',
+  },
+  history: {
+    range: 24,
+    points: [],
+    drives: [],
+    interval: 60,
+    series: { total: true },
+    hoverT: null,
+    hoverIndex: -1,
+  },
+};
+
+const chart = {
+  canvas: null,
+  ctx: null,
+  rects: [],
+  hover: null,
+  wrap: null,
+  items: [],
+  view: { scale: 1, ox: 0, oy: 0, dragging: false, lastX: 0, lastY: 0, moved: false },
+};
+
+const PALETTE = [
+  '#9beeff', '#8bffc0', '#ffd37a', '#c9a7ff', '#ff9fcf',
+  '#8fb8ff', '#b6ffdd', '#ffb08a', '#a8f0ff', '#d7c4ff',
+];
+const driveColors = new Map();
+
+const ICONS = {
+  folder: '<svg viewBox="0 0 24 24"><path d="M3 7.2A2.2 2.2 0 0 1 5.2 5h3.5l2 2.2h8.1A2.2 2.2 0 0 1 21 9.4v7.4a2.2 2.2 0 0 1-2.2 2.2H5.2A2.2 2.2 0 0 1 3 16.8z" fill="currentColor"/></svg>',
+  file: '<svg viewBox="0 0 24 24"><path d="M6.5 2.5h7l4.5 4.5v14a1.5 1.5 0 0 1-1.5 1.5h-10A1.5 1.5 0 0 1 5 21V4a1.5 1.5 0 0 1 1.5-1.5z" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M13.5 2.5V7H18" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>',
+  drive: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M6 9.5h7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="17" cy="15" r="1.3" fill="currentColor"/></svg>',
+};
+
+/* ------------------------------ 格式化 ------------------------------ */
+
+function fmtBytes(n) {
+  if (n === null || n === undefined || !isFinite(n)) return '—';
+  if (n < 1024) return Math.round(n) + ' B';
+  const units = ['KB', 'MB', 'GB', 'TB', 'PB'];
+  let v = n / 1024;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i += 1;
+  }
+  const digits = v >= 100 ? 0 : v >= 10 ? 1 : 2;
+  return v.toFixed(digits) + ' ' + units[i];
+}
+
+function fmtNum(n) {
+  if (n === null || n === undefined || !isFinite(n)) return '—';
+  return Number(n).toLocaleString('zh-CN');
+}
+
+function pad2(n) {
+  return String(n).padStart(2, '0');
+}
+
+function fmtDateTime(ms) {
+  if (!ms) return '—';
+  const d = new Date(ms);
+  return `${d.getFullYear()}/${pad2(d.getMonth() + 1)}/${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+function fmtClock(ms) {
+  const d = new Date(ms || Date.now());
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]));
+}
+
+function hexA(hex, alpha) {
+  const n = parseInt(hex.slice(1), 16);
+  return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${alpha})`;
+}
+
+function driveColor(letter) {
+  const key = String(letter || '?').slice(0, 2).toUpperCase();
+  if (!driveColors.has(key)) {
+    let h = 0;
+    for (const ch of key) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+    driveColors.set(key, PALETTE[h % PALETTE.length]);
+  }
+  return driveColors.get(key);
+}
+
+function within(child, parent) {
+  const c = String(child || '').toLowerCase();
+  const p = String(parent || '').toLowerCase().replace(/\\+$/, '');
+  return c === p || c.startsWith(p + '\\');
+}
+
+function toast(msg) {
+  const el = document.createElement('div');
+  el.className = 'toast';
+  el.textContent = msg;
+  document.body.appendChild(el);
+  setTimeout(() => {
+    el.classList.add('out');
+    setTimeout(() => el.remove(), 300);
+  }, 3200);
+}
+
+/* ------------------------------ 初始化 ------------------------------ */
+
+function init() {
+  chart.canvas = $('#treemap');
+  chart.wrap = $('#canvasWrap');
+  chart.ctx = chart.canvas.getContext('2d');
+
+  SoundFX.init();
+  bindUI();
+  setupChart();
+  setup3D();
+  setupUsb3D();
+  setupNeural();
+  setupAmbient();
+  setupAiNotice();
+  bindTelemetry();
+  setupHints();
+  refreshMemory();
+  setInterval(refreshMemory, 3000);
+  runBoot();
+
+  const savedMode = localStorage.getItem('fs_view_mode') || (localStorage.getItem('fs_view3d') === '1' ? '3d' : '2d');
+  if (savedMode === '3d' || savedMode === 'neural') {
+    let waited = 0;
+    const timer = setInterval(() => {
+      waited += 1;
+      if (state.view3d || state.viewNeural) {
+        clearInterval(timer);
+        return;
+      }
+      if (state.status && !state.status.scanning) {
+        clearInterval(timer);
+        setViewMode(savedMode);
+      } else if (waited > 120) {
+        clearInterval(timer);
+      }
+    }, 1000);
+  }
+
+  connectSSE();
+  loadDir('');
+  setInterval(tick, 1000);
+}
+
+function bindUI() {
+  $('#btnMini').addEventListener('click', () => setMiniMode(true));
+  $('#btnMiniRestore').addEventListener('click', () => setMiniMode(false));
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && document.body.classList.contains('mini-mode')) setMiniMode(false);
+    if (e.ctrlKey && (e.key === 'm' || e.key === 'M')) {
+      e.preventDefault();
+      setMiniMode(!document.body.classList.contains('mini-mode'));
+    }
+  });
+  $('#driveList').addEventListener('click', (e) => {
+    const card = e.target.closest('.drive-card');
+    if (!card) return;
+    state.scope = 'local';
+    updateScopeTabs();
+    loadDir(card.dataset.path);
+  });
+
+  $('#breadcrumb').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-path]');
+    if (!btn) return;
+    loadDir(btn.dataset.path);
+  });
+
+  $('#tableBody').addEventListener('click', (e) => {
+    const tr = e.target.closest('tr');
+    if (!tr) return;
+    const isDir = tr.dataset.dir === '1';
+    if (isDir) {
+      clearTimeout(state.fileDetailTimer);
+      loadDir(tr.dataset.path);
+      return;
+    }
+    clearTimeout(state.fileDetailTimer);
+    state.fileDetailTimer = setTimeout(() => {
+      openFileDetail({
+        name: tr.dataset.name,
+        path: tr.dataset.path,
+        size: Number(tr.dataset.size),
+        mtime: Number(tr.dataset.mtime) || 0,
+        drive: tr.dataset.drive,
+        isDir: false,
+      });
+    }, 320);
+  });
+
+  $('#tableBody').addEventListener('dblclick', (e) => {
+    const tr = e.target.closest('tr');
+    if (!tr || tr.dataset.dir === '1') return;
+    clearTimeout(state.fileDetailTimer);
+    openPath(tr.dataset.path);
+  });
+
+  $$('.file-table th.sortable').forEach((th) => {
+    th.addEventListener('click', () => setSort(th.dataset.sort));
+  });
+
+  $('#btnRefresh').addEventListener('click', () => loadDir(state.path, { nocache: true }));
+  $('#scopeTabs').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-scope]');
+    if (!btn) return;
+    setScope(btn.dataset.scope);
+  });
+
+  $('#usbTelemetry').addEventListener('click', jumpToUsbFiles);
+  $('#usbSideList').addEventListener('click', (e) => {
+    const card = e.target.closest('[data-usb-letter]');
+    if (!card) return;
+    selectUsb(card.dataset.usbLetter);
+    jumpToUsbFiles();
+  });
+  $('#usbFileSearch').addEventListener('input', () => {
+    clearTimeout(state.usbSearchTimer);
+    state.usbSearchTimer = setTimeout(() => {
+      state.usbFiles.q = $('#usbFileSearch').value.trim();
+      state.usbFiles.page = 1;
+      loadUsbFiles(true);
+    }, 260);
+  });
+  $('#usbPrev').addEventListener('click', () => {
+    if (state.usbFiles.page <= 1) return;
+    state.usbFiles.page -= 1;
+    loadUsbFiles(true);
+  });
+  $('#usbNext').addEventListener('click', () => {
+    const pages = Math.max(1, Math.ceil(state.usbFiles.total / state.usbFiles.pageSize));
+    if (state.usbFiles.page >= pages) return;
+    state.usbFiles.page += 1;
+    loadUsbFiles(true);
+  });
+  $('#usbFileBody').addEventListener('click', (e) => {
+    const tr = e.target.closest('tr[data-path]');
+    if (!tr) return;
+    openFileDetail({
+      name: tr.dataset.name,
+      path: tr.dataset.path,
+      size: Number(tr.dataset.size) || 0,
+      mtime: Number(tr.dataset.mtime) || 0,
+      drive: tr.dataset.drive,
+      isDir: false,
+    });
+  });
+  $('#usbFileBody').addEventListener('dblclick', (e) => {
+    const tr = e.target.closest('tr[data-path]');
+    if (!tr) return;
+    openPath(tr.dataset.path);
+  });
+
+  $('#btnTop').addEventListener('click', openTopFiles);
+  $('#btnTypes').addEventListener('click', openTypes);
+  $('#btnHistory').addEventListener('click', () => openHistory(state.history.range || 24));
+  $('#btnSettings').addEventListener('click', openSettings);
+
+  $('#modal').addEventListener('click', (e) => {
+    if (e.target.closest('[data-close]')) closeModal();
+    const rangeBtn = e.target.closest('[data-range]');
+    if (rangeBtn) {
+      loadHistoryRange(Number(rangeBtn.dataset.range));
+      return;
+    }
+    const seriesChip = e.target.closest('[data-series]');
+    if (seriesChip) {
+      toggleHistorySeries(seriesChip.dataset.series);
+      return;
+    }
+    if (e.target.closest('#autostartSwitch')) {
+      toggleAutostart();
+      return;
+    }
+    const action = e.target.closest('[data-action]');
+    if (action) {
+      const path = action.dataset.path;
+      if (action.dataset.action === 'reveal') {
+        fetch('/api/reveal?path=' + encodeURIComponent(path))
+          .then((r) => r.json())
+          .then((d) => {
+            if (d.error) toast(d.error);
+          })
+          .catch(() => toast('无法打开资源管理器'));
+      } else if (action.dataset.action === 'open') {
+        openPath(path);
+      } else if (action.dataset.action === 'opendir') {
+        closeModal();
+        loadDir(path);
+      }
+    }
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      if (!$('#modal').classList.contains('hidden')) closeModal();
+      hideSearch();
+    }
+  });
+
+  const search = $('#search');
+  search.addEventListener('input', () => {
+    clearTimeout(state.searchTimer);
+    const q = search.value.trim();
+    if (!q) {
+      hideSearch();
+      return;
+    }
+    state.searchTimer = setTimeout(() => doSearch(q), 220);
+  });
+  search.addEventListener('focus', () => {
+    if (search.value.trim()) doSearch(search.value.trim());
+  });
+
+  $('#searchResults').addEventListener('click', (e) => {
+    const item = e.target.closest('.sr-item');
+    if (!item) return;
+      hideSearch();
+      $('#search').value = '';
+      if (item.dataset.dir === '1') {
+        loadDir(item.dataset.path);
+      } else {
+        openFileDetail({
+          name: item.dataset.name,
+          path: item.dataset.path,
+          size: Number(item.dataset.size),
+          mtime: Number(item.dataset.mtime) || 0,
+          drive: item.dataset.drive,
+          isDir: false,
+        });
+      }
+  });
+
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.search')) hideSearch();
+  });
+}
+
+/* ------------------------------ SSE ------------------------------ */
+
+function connectSSE() {
+  const es = new EventSource('/api/events');
+  es.addEventListener('status', (e) => {
+    try {
+      applyStatus(JSON.parse(e.data));
+    } catch {}
+  });
+  es.addEventListener('changes', (e) => {
+    try {
+      pushFeed(JSON.parse(e.data));
+    } catch {}
+  });
+  es.addEventListener('invalidate', (e) => {
+    try {
+      onInvalidate(JSON.parse(e.data));
+    } catch {}
+  });
+  es.addEventListener('history', (e) => {
+    try {
+      onHistoryEvent(JSON.parse(e.data));
+    } catch {}
+  });
+  es.onopen = () => {
+    if (!state.status) setLive('scan', '已连接', '正在读取索引…');
+  };
+  es.onerror = () => {
+    setLive('off', '实时连接断开', '正在自动重连…');
+  };
+}
+
+function setLive(kind, title, sub) {
+  const el = $('#liveBadge');
+  el.classList.remove('on', 'off');
+  if (kind === 'on') el.classList.add('on');
+  if (kind === 'off') el.classList.add('off');
+  $('#liveTitle').textContent = title;
+  $('#liveSub').textContent = sub;
+}
+
+function setMiniMode(on) {
+  const next = !!on;
+  if (next === document.body.classList.contains('mini-mode')) return;
+  document.body.classList.toggle('mini-mode', next);
+  const panel = $('#miniPanel');
+  if (panel) panel.classList.toggle('hidden', !next);
+  if (next) renderMini();
+  try {
+    if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
+      window.chrome.webview.postMessage(next ? 'mini' : 'normal');
+    } else if (next) {
+      window.resizeTo(620, 420);
+    }
+  } catch {}
+}
+
+function renderMini() {
+  if (!document.body.classList.contains('mini-mode')) return;
+  const s = state.status;
+  if (!s) return;
+  const local = (s.drives || []).filter((d) => !d.removable);
+  const usb = (s.drives || []).filter((d) => d.removable);
+  const setText = (id, value) => {
+    const el = $('#' + id);
+    if (el) el.textContent = value;
+  };
+  setText('miniTotal', fmtBytes(s.totals.bytes));
+  setText('miniFiles', fmtNum(s.totals.files));
+  setText('miniDrives', `${local.length} / ${usb.length}`);
+  setText('miniUsb', usb.length);
+  const net = state.network;
+  setText('miniNetDown', fmtSpeed(net ? net.down : 0));
+  setText('miniNetUp', fmtSpeed(net ? net.up : 0));
+  const mem = state.memory;
+  if (mem && mem.system) {
+    const total = mem.system.total || 1;
+    const used = mem.system.used || 0;
+    const pct = Math.min(100, (used / total) * 100);
+    setText('miniMem', pct.toFixed(1) + '%');
+    setText('miniMemSub', `${fmtBytes(used)} / ${fmtBytes(total)}`);
+    const bar = $('#miniMemBar');
+    if (bar) bar.style.width = pct.toFixed(1) + '%';
+  }
+  const proc = state.processes && state.processes.list ? state.processes.list[0] : null;
+  setText('miniProc', proc ? proc.name : '—');
+  setText('miniProcSub', proc ? `${fmtBytes(proc.mem)} · 处理器 ${Number(proc.cpu || 0).toFixed(1)}%` : '等待进程数据');
+  const firstUsb = usb[0];
+  const usbBox = document.querySelector('.mini-usb');
+  if (usbBox) {
+    usbBox.classList.toggle('has-usb', !!firstUsb);
+    usbBox.classList.toggle('has-risk', !!(firstUsb && Number(firstUsb.suspiciousCount) > 0));
+  }
+  if (firstUsb) {
+    setText('miniUsbInfo', `${firstUsb.letter} ${firstUsb.volumeName || 'U盘'}`);
+    setText(
+      'miniUsbSub',
+      `读 ${fmtSpeed(firstUsb.readBps || 0)} · 写 ${fmtSpeed(firstUsb.writeBps || 0)} · 高风险 ${fmtNum(firstUsb.suspiciousCount || 0)}`
+    );
+  } else {
+    setText('miniUsbInfo', '未连接');
+    setText('miniUsbSub', '插入后自动识别');
+  }
+  setText('miniScan', s.scanning ? `正在统计 · ${fmtNum(s.totals.files)} 个文件` : '实时监控中');
+  const now = new Date();
+  setText('miniTime', now.toLocaleTimeString('zh-CN', { hour12: false }));
+}
+
+function applyStatus(s) {
+  if (!s || !Array.isArray(s.drives)) return;
+  state.status = s;
+
+  $('#statTotal').textContent = fmtBytes(s.totals.bytes);
+  $('#statFiles').textContent = fmtNum(s.totals.files);
+  $('#statDirs').textContent = fmtNum(s.totals.dirs);
+  const usbCount = s.drives.filter((d) => d.removable).length;
+  $('#statDrives').textContent = fmtNum(s.drives.length - usbCount);
+  const statUsb = $('#statUsb');
+  if (statUsb) statUsb.textContent = fmtNum(usbCount);
+
+  renderDrives(s);
+  renderScanStrip(s);
+  if (s.network) renderNetwork(s.network);
+  if (s.processes) renderProcesses(s.processes);
+
+  const scanningDrive = s.drives.find((d) => d.state === 'scanning');
+  if (s.scanning) {
+    setLive('scan', '正在索引磁盘', `${scanningDrive ? scanningDrive.letter : ''} · ${fmtNum(s.totals.files)} 个文件`);
+  } else {
+    const allWatching = s.drives.every((d) => d.watchState === 'on' || d.state === 'skipped');
+    if (allWatching) {
+      setLive('on', '实时监控中', `${s.drives.length} 个磁盘 · ${fmtNum(s.totals.files)} 个文件`);
+    } else {
+      setLive('off', '部分磁盘未监听', '文件变化可能无法实时更新');
+    }
+  }
+
+  if (!state.feedInitialized) {
+    state.feedInitialized = true;
+    if (Array.isArray(s.recentChanges) && s.recentChanges.length) {
+      state.feed = s.recentChanges.slice(0, 60);
+      renderFeed();
+    }
+  }
+
+  if (state.listing && state.listing.overview) {
+    const byLetter = new Map(s.drives.map((d) => [d.letter, d]));
+    for (const c of state.listing.children) {
+      const d = byLetter.get(c.drive);
+      if (!d) continue;
+      c.size = d.bytes;
+      c.files = d.files;
+      c.dirs = d.dirs;
+      c.state = d.state;
+      c.capacity = d.total;
+      c.free = d.free;
+    }
+    state.listing.size = state.listing.children.reduce((a, c) => a + (c.size || 0), 0);
+    state.listing.files = state.listing.children.reduce((a, c) => a + (c.files || 0), 0);
+    state.listing.dirs = state.listing.children.reduce((a, c) => a + (c.dirs || 0), 0);
+    renderChart();
+    renderTable();
+    updateHeadings();
+  }
+
+  document.title = `FileScope · ${fmtBytes(s.totals.bytes)} · ${fmtNum(s.totals.files)} 个文件`;
+  renderMini();
+}
+
+function renderScanStrip(s) {
+  const el = $('#scanstrip');
+  const text = $('#scanstripText');
+  const active = s.drives.find((d) => d.state === 'scanning');
+  if (active) {
+    el.classList.remove('done');
+    text.innerHTML =
+      `正在索引 <b>${esc(active.letter)}</b> · 已读取 <b>${fmtBytes(active.bytes)}</b>` +
+      ` · ${fmtNum(active.files)} 个文件 · ${fmtNum(active.dirs)} 个文件夹` +
+      `<span class="cur" title="${esc(active.currentDir)}">${esc(active.currentDir)}</span>`;
+  } else {
+    el.classList.add('done');
+    const skipped = s.drives.filter((d) => d.watchState === 'error').length;
+    const err = s.errorCount
+      ? ` <span class="err">· 跳过 ${fmtNum(s.errorCount)} 个无权限目录</span>`
+      : '';
+    const watchErr = skipped ? ` <span class="err">· ${skipped} 个磁盘监听受限</span>` : '';
+    text.innerHTML =
+      `索引完成 · <b>${s.drives.length}</b> 个磁盘 · <b>${fmtBytes(s.totals.bytes)}</b>` +
+      ` · <b>${fmtNum(s.totals.files)}</b> 个文件 · 正在实时监控变化${err}${watchErr}`;
+  }
+}
+
+function renderDrives(s) {
+  const all = s.drives || [];
+  const local = all.filter((d) => !d.removable);
+  const usb = all.filter((d) => d.removable);
+  $('#driveNote').textContent = `${local.length} 个本地磁盘 · ${s.scanning ? '统计中' : '实时'}`;
+  renderUSBModules(usb);
+  const html = local.map((d) => {
+    const stateText = {
+      queued: '排队中', scanning: '扫描中', watch: '实时监控', skipped: '已跳过', error: '错误',
+    }[d.state] || d.state;
+    const stateClass = d.state === 'scanning' ? 'scanning' : d.state === 'watch' ? 'watch' : d.watchState === 'error' ? 'error' : '';
+    const used = d.total != null && d.free != null ? d.total - d.free : null;
+    const pct = used != null && d.total ? Math.max(0, Math.min(100, (used / d.total) * 100)) : 0;
+    const color = driveColor(d.letter);
+    return `
+      <button class="drive-card" data-path="${esc(d.root)}" title="进入 ${esc(d.letter)}"
+        data-tip="${esc(`${d.letter} 磁盘：已经统计到 ${fmtBytes(d.bytes)}，一共 ${fmtNum(d.files)} 个文件。\n磁盘总共 ${d.total != null ? fmtBytes(d.total) : '未知'}，已经用了 ${used != null ? fmtBytes(used) : '未知'}，还剩 ${d.free != null ? fmtBytes(d.free) : '未知'}。`)}">
+        <div class="dc-top">
+          <span class="dc-letter" style="color:${color}">${esc(d.letter)}</span>
+          <span class="dc-state ${stateClass}">${stateText}</span>
+        </div>
+        <div class="dc-size" data-tip="${esc(`这个磁盘上已经统计到的文件加起来有 ${fmtBytes(d.bytes)}。`)}">${d.state === 'queued' ? '<span style="color:var(--muted-2);font-weight:400;font-size:12px">等待统计…</span>' : fmtBytes(d.bytes)}</div>
+        <div class="dc-sub" data-tip="${esc(`这个磁盘上一共有 ${fmtNum(d.files)} 个文件、${fmtNum(d.dirs)} 个文件夹。`)}">${fmtNum(d.files)} 个文件 · ${fmtNum(d.dirs)} 个文件夹</div>
+        <div class="cap"><i style="width:${pct.toFixed(1)}%;background:linear-gradient(90deg, ${hexA(color, 0.9)}, ${hexA(color, 0.55)})"></i></div>
+        <div class="cap-text" data-tip="${esc(`这个磁盘一共 ${d.total != null ? fmtBytes(d.total) : '未知'}，已经用了 ${used != null ? fmtBytes(used) : '未知'}，还剩 ${d.free != null ? fmtBytes(d.free) : '未知'}。`)}">
+          <span>${used != null ? `已用 ${fmtBytes(used)} / ${fmtBytes(d.total)}` : '容量未知'}</span>
+          <span>${d.free != null ? `剩余 ${fmtBytes(d.free)}` : ''}</span>
+        </div>
+      </button>`;
+  }).join('');
+
+  if (html !== state.lastDriveHtml) {
+    state.lastDriveHtml = html;
+    $('#driveList').innerHTML = html;
+  }
+}
+
+function renderUSB(usb) {
+  const box = $('#usbList');
+  const count = $('#usbCount');
+  if (!box) return;
+  const drives = usb || [];
+  if (count) count.textContent = drives.length ? `${drives.length} 个` : '未检测到';
+  if (!drives.length) {
+    box.innerHTML = '<div class="usb-empty">未检测到外部 U 盘。插入 U 盘后会自动出现在这里。</div>';
+    return;
+  }
+
+  box.innerHTML = drives.map((d) => {
+    const used = d.total != null && d.free != null ? d.total - d.free : null;
+    const risk = Number(d.suspiciousCount) || 0;
+    const exec = Number(d.executableCount) || 0;
+    const types = Array.isArray(d.types) ? d.types.slice(0, 8) : [];
+    const scanning = d.state === 'scanning';
+    const typeHtml = types.length
+      ? types.map((t) => {
+          const color = driveColor('U' + t.ext);
+          const ext = t.ext === '无扩展名' ? '无扩展名' : '.' + t.ext;
+          return `<span class="usb-type" style="border-color:${hexA(color, 0.22)}"><em style="color:${color}">${esc(ext)}</em> ${fmtBytes(t.bytes)} <small>${fmtNum(t.files)} 个</small></span>`;
+        }).join('')
+      : `<span class="usb-type-empty">${scanning ? '正在统计文件类型…' : '暂无文件类型数据'}</span>`;
+
+    let riskHtml;
+    if (risk) {
+      riskHtml = `<div class="usb-risk" data-tip="${esc(`发现 ${fmtNum(risk)} 个高风险文件，例如自动运行配置、伪装文件、脚本或快捷方式。这里只根据文件名和扩展名判断，不代表一定是病毒。`)}">
+           <b>发现 ${fmtNum(risk)} 个高风险文件</b>
+           <small>只根据文件名和扩展名判断，仅供参考</small>
+           <ul>${(d.suspicious || []).slice(0, 5).map((f) => `<li title="${esc(f.path)}">${esc(f.name)} <em>${esc(f.reason)}</em></li>`).join('')}</ul>
+         </div>`;
+    } else if (exec) {
+      riskHtml = `<div class="usb-caution" data-tip="${esc(`这个 U 盘里有 ${fmtNum(exec)} 个可执行程序或快捷方式，不是一定有问题，但建议确认来源后再打开。`)}">
+           <b>有 ${fmtNum(exec)} 个可执行程序/快捷方式</b>
+           <small>不是一定有问题，建议确认来源后再打开</small>
+           <ul>${(d.executables || []).slice(0, 3).map((f) => `<li title="${esc(f.path)}">${esc(f.name)} <em>${esc(f.reason)}</em></li>`).join('')}</ul>
+         </div>`;
+    } else {
+      riskHtml = '<div class="usb-safe">未发现明显可疑文件</div>';
+    }
+
+    return `<div class="usb-card${risk ? ' has-risk' : ''}">
+      <div class="usb-top">
+        <div class="usb-letter">${esc(d.letter)}</div>
+        <div class="usb-title">
+          <b>${esc(d.volumeName || '可移动磁盘')}</b>
+          <small>U 盘 · ${fmtNum(d.files || 0)} 个文件 · ${fmtNum(d.dirs || 0)} 个文件夹</small>
+        </div>
+        <div class="usb-speed">
+          <span data-tip="读取速度：电脑刚刚从 U 盘读取数据的速度。"><b>${scanning ? '统计中' : fmtSpeed(d.readBps || 0)}</b><small>读取</small></span>
+          <span data-tip="写入速度：电脑刚刚向 U 盘写入数据的速度。"><b>${scanning ? '统计中' : fmtSpeed(d.writeBps || 0)}</b><small>写入</small></span>
+        </div>
+      </div>
+      <div class="usb-meta">
+        <span>已统计 <b>${fmtBytes(d.bytes || 0)}</b></span>
+        <span>容量 <b>${d.total != null ? fmtBytes(d.total) : '未知'}</b></span>
+        <span>已用 <b>${used != null ? fmtBytes(used) : '未知'}</b></span>
+        <span>剩余 <b>${d.free != null ? fmtBytes(d.free) : '未知'}</b></span>
+      </div>
+      <div class="usb-types" data-tip="这里是这个 U 盘里文件最多的类型。扩展名后面的数字是该类型文件占了多大、一共有多少个。">${typeHtml}</div>
+      ${riskHtml}
+    </div>`;
+  }).join('');
+}
+
+function setScope(scope) {
+  const next = scope === 'usb' ? 'usb' : 'local';
+  if (state.scope === next && state.listing && state.listing.overview) {
+    updateScopeTabs();
+    return;
+  }
+  state.scope = next;
+  updateScopeTabs();
+  loadDir('', { scope: next, nocache: true });
+}
+
+function updateScopeTabs() {
+  $$('#scopeTabs [data-scope]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.scope === state.scope);
+  });
+}
+
+/* ------------------------------ 外部 U 盘模块 ------------------------------ */
+
+function usbRiskSummary(d) {
+  const risk = Number(d.suspiciousCount) || 0;
+  const exec = Number(d.executableCount) || 0;
+  if (risk) return { kind: 'risk', text: `高风险 ${fmtNum(risk)}`, risk, exec };
+  if (exec) return { kind: 'caution', text: `可执行 ${fmtNum(exec)}`, risk, exec };
+  return { kind: 'safe', text: '未发现可疑文件', risk, exec };
+}
+
+function renderUSBModules(usb) {
+  const drives = usb || [];
+  const st = state.usbFiles;
+  const first = drives[0] || null;
+  const current = drives.find((d) => d.letter === st.letter) || first;
+  const summary = first ? usbRiskSummary(first) : null;
+
+  const note = $('#usbNote');
+  if (note) note.textContent = drives.length ? `${drives.length} 个` : '未检测到';
+  const letter = $('#usbLetter');
+  if (letter) letter.textContent = first ? first.letter : '—';
+  const speed = $('#usbSpeedMini');
+  if (speed) {
+    if (!first) speed.textContent = '插入后自动识别';
+    else if (first.state === 'scanning') speed.textContent = '正在统计…';
+    else speed.textContent = `读 ${fmtSpeed(first.readBps || 0)} · 写 ${fmtSpeed(first.writeBps || 0)}`;
+  }
+  const riskMini = $('#usbRiskMini');
+  if (riskMini) {
+    riskMini.textContent = summary ? summary.text : '—';
+    riskMini.className = 'tc-foot' + (summary && summary.kind !== 'safe' ? ' usb-risk-text' : '');
+  }
+  const usbTelemetry = $('#usbTelemetry');
+  if (usbTelemetry) {
+    usbTelemetry.dataset.tip = first
+      ? `外部 U 盘：${first.letter} ${first.volumeName || ''}。\n读取 ${fmtSpeed(first.readBps || 0)}，写入 ${fmtSpeed(first.writeBps || 0)}。\n点击可以跳到下面的 U 盘文件列表。`
+      : '未检测到外部 U 盘。插入后会自动识别。';
+    usbTelemetry.classList.toggle('alert-card', !!(summary && summary.kind === 'risk'));
+  }
+
+  const sideNote = $('#usbSideNote');
+  if (sideNote) sideNote.textContent = drives.length ? `${drives.length} 个` : '未检测到';
+  const side = $('#usbSideList');
+  if (side) {
+    if (!drives.length) {
+      side.innerHTML = '<div class="usb-side-empty">未检测到外部 U 盘。插入后会自动出现。</div>';
+    } else {
+      side.innerHTML = drives.map((d) => {
+        const sum = usbRiskSummary(d);
+        return `<button class="usb-side-card${sum.kind === 'risk' ? ' has-risk' : ''}" type="button" data-usb-letter="${esc(d.letter)}">
+          <div class="usb-side-top"><b>${esc(d.letter)}</b><span>${esc(d.volumeName || '可移动磁盘')}</span></div>
+          <div class="usb-side-size">${fmtBytes(d.bytes || 0)} <small>/ ${d.total != null ? fmtBytes(d.total) : '未知'}</small></div>
+          <div class="usb-side-speed">读 ${d.state === 'scanning' ? '…' : fmtSpeed(d.readBps || 0)} · 写 ${d.state === 'scanning' ? '…' : fmtSpeed(d.writeBps || 0)}</div>
+          <div class="usb-side-risk ${sum.kind}">${sum.text}</div>
+        </button>`;
+      }).join('');
+    }
+  }
+
+  const title = $('#usbFilesTitle');
+  const filesNote = $('#usbFilesNote');
+  const typesBox = $('#usbFileTypes');
+  const riskBox = $('#usbFileRisk');
+  const body = $('#usbFileBody');
+  const pageEl = $('#usbPage');
+  const prev = $('#usbPrev');
+  const next = $('#usbNext');
+  const search = $('#usbFileSearch');
+
+  if (!first) {
+    st.letter = '';
+    st.items = [];
+    st.total = 0;
+    st.renderedSig = '';
+    updateUsb3D(null);
+    if (title) title.textContent = '未检测到外部 U 盘';
+    if (filesNote) filesNote.textContent = '—';
+    if (typesBox) typesBox.innerHTML = '';
+    if (riskBox) riskBox.innerHTML = '';
+    if (body) body.innerHTML = '<tr><td colspan="4" class="usb-file-empty">未检测到外部 U 盘。插入后这里会显示 U 盘里的文件。</td></tr>';
+    if (pageEl) pageEl.textContent = '—';
+    if (prev) prev.disabled = true;
+    if (next) next.disabled = true;
+    if (search) search.value = '';
+    return;
+  }
+
+  if (title) title.textContent = `${current.letter} ${current.volumeName || '可移动磁盘'} · ${fmtNum(current.files || 0)} 个文件`;
+  if (filesNote) filesNote.textContent = current.state === 'scanning' ? '正在统计…' : `共 ${fmtNum(current.files || 0)} 个文件`;
+  if (typesBox) renderUsbTypes(typesBox, current);
+  if (riskBox) renderUsbRisk(riskBox, current);
+  updateUsb3D(current);
+
+  if (st.letter !== current.letter) {
+    st.letter = current.letter;
+    st.page = 1;
+    st.q = '';
+    st.items = [];
+    st.total = 0;
+    st.state = current.state;
+    if (search) search.value = '';
+    loadUsbFiles(true);
+  } else if (st.state === 'scanning' && current.state === 'watch') {
+    st.state = current.state;
+    loadUsbFiles(true);
+  } else {
+    st.state = current.state;
+    renderUsbFilePage();
+  }
+}
+
+function renderUsbTypes(box, d) {
+  const types = Array.isArray(d.types) ? d.types.slice(0, 8) : [];
+  if (!types.length) {
+    box.innerHTML = `<span class="usb-type-empty">${d.state === 'scanning' ? '正在统计文件类型…' : '暂无文件类型数据'}</span>`;
+    return;
+  }
+  box.innerHTML = types.map((t) => {
+    const color = driveColor('U' + t.ext);
+    const ext = t.ext === '无扩展名' ? '无扩展名' : '.' + t.ext;
+    return `<span class="usb-type" style="border-color:${hexA(color, 0.22)}"><em style="color:${color}">${esc(ext)}</em> ${fmtBytes(t.bytes)} <small>${fmtNum(t.files)} 个</small></span>`;
+  }).join('');
+}
+
+function renderUsbRisk(box, d) {
+  const risk = Number(d.suspiciousCount) || 0;
+  const exec = Number(d.executableCount) || 0;
+  if (risk) {
+    box.innerHTML = `<div class="usb-risk" data-tip="${esc(`发现 ${fmtNum(risk)} 个高风险文件。这里只根据文件名和扩展名判断，不代表一定是病毒。`)}">
+      <b>发现 ${fmtNum(risk)} 个高风险文件</b>
+      <small>只根据文件名和扩展名判断，仅供参考</small>
+      <ul>${(d.suspicious || []).slice(0, 5).map((f) => `<li title="${esc(f.path)}">${esc(f.name)} <em>${esc(f.reason)}</em></li>`).join('')}</ul>
+    </div>`;
+  } else if (exec) {
+    box.innerHTML = `<div class="usb-caution"><b>有 ${fmtNum(exec)} 个可执行程序或快捷方式</b><small>不是一定有问题，建议确认来源后再打开</small></div>`;
+  } else {
+    box.innerHTML = '<div class="usb-safe">未发现明显可疑文件</div>';
+  }
+}
+
+async function loadUsbFiles(force) {
+  const st = state.usbFiles;
+  if (!st.letter) return;
+  const token = ++st.token;
+  try {
+    const qs = new URLSearchParams({
+      letter: st.letter,
+      page: String(st.page),
+      pageSize: String(st.pageSize),
+      q: st.q || '',
+    });
+    const res = await fetch('/api/usb-files?' + qs.toString(), { cache: 'no-store' });
+    if (token !== st.token) return;
+    if (!res.ok) {
+      st.items = [];
+      st.total = 0;
+      renderUsbFilePage();
+      return;
+    }
+    const data = await res.json();
+    if (token !== st.token) return;
+    st.items = data.items || [];
+    st.total = data.total || 0;
+    renderUsbFilePage();
+  } catch {}
+}
+
+function renderUsbFilePage() {
+  const st = state.usbFiles;
+  const body = $('#usbFileBody');
+  const pageEl = $('#usbPage');
+  const prev = $('#usbPrev');
+  const next = $('#usbNext');
+  const note = $('#usbFilesNote');
+  const sig = `${st.letter}|${st.page}|${st.q}|${st.total}|${st.items.map((f) => f.path).join('|')}`;
+  if (sig === st.renderedSig) return;
+  st.renderedSig = sig;
+  const pages = Math.max(1, Math.ceil(st.total / st.pageSize));
+  if (note) note.textContent = st.q ? `搜索到 ${fmtNum(st.total)} 个文件` : `共 ${fmtNum(st.total)} 个文件`;
+  if (pageEl) pageEl.textContent = `${st.page} / ${pages}`;
+  if (prev) prev.disabled = st.page <= 1;
+  if (next) next.disabled = st.page >= pages;
+  if (!body) return;
+  if (!st.items.length) {
+    body.innerHTML = `<tr><td colspan="4" class="usb-file-empty">${st.q ? '没有找到匹配的文件' : '正在读取 U 盘文件…'}</td></tr>`;
+    return;
+  }
+  body.innerHTML = st.items.map((f) => {
+    const ext = f.name.includes('.') ? f.name.split('.').pop().toLowerCase() : '无扩展名';
+    return `<tr data-path="${esc(f.path)}" data-name="${esc(f.name)}" data-size="${f.size || 0}" data-mtime="${f.mtime || 0}" data-drive="${esc(st.letter)}">
+      <td><div class="td-name"><span class="ficon file">${ICONS.file}</span><div class="name-text"><div class="name-main">${esc(f.name)}</div><div class="name-path">${esc(f.path)}</div></div></div></td>
+      <td><span class="usb-ext">${esc(ext)}</span></td>
+      <td><div class="size-main">${fmtBytes(f.size)}</div><div class="size-exact">${fmtNum(f.size)} 字节</div></td>
+      <td class="td-time">${f.mtime ? fmtDateTime(f.mtime) : '—'}</td>
+    </tr>`;
+  }).join('');
+}
+
+function selectUsb(letter) {
+  if (!letter || state.usbFiles.letter === letter) return;
+  state.usbFiles.letter = letter;
+  state.usbFiles.page = 1;
+  state.usbFiles.q = '';
+  state.usbFiles.items = [];
+  const search = $('#usbFileSearch');
+  if (search) search.value = '';
+  loadUsbFiles(true);
+}
+
+function jumpToUsbFiles() {
+  const panel = $('#usbFilesPanel');
+  if (panel) panel.scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
+/* ------------------------------ U 盘 3D 模型 ------------------------------ */
+
+const usb3D = {
+  ready: false,
+  renderer: null,
+  scene: null,
+  camera: null,
+  group: null,
+  host: null,
+  led: null,
+  raf: 0,
+  visible: false,
+  risk: false,
+  speed: 0,
+};
+
+function setupUsb3D() {
+  usb3D.host = $('#usbModelCanvas');
+  if (!usb3D.host) return;
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(() => resizeUsb3D()).observe(usb3D.host);
+  }
+  if (typeof IntersectionObserver !== 'undefined') {
+    const observer = new IntersectionObserver(
+      (entries) => {
+        usb3D.visible = entries.some((e) => e.isIntersecting);
+        if (usb3D.visible) startUsb3D();
+        else stopUsb3D();
+      },
+      { threshold: 0.05 }
+    );
+    observer.observe($('#usbModel'));
+  } else {
+    usb3D.visible = true;
+  }
+}
+
+function ensureUsb3D() {
+  if (usb3D.ready) return true;
+  if (!window.THREE || !usb3D.host) return false;
+  try {
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(usb3D.host.clientWidth || 154, usb3D.host.clientHeight || 74, false);
+    renderer.setClearColor(0x020506, 0);
+    if (THREE.sRGBEncoding) renderer.outputEncoding = THREE.sRGBEncoding;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.2;
+    usb3D.host.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(34, (usb3D.host.clientWidth || 154) / (usb3D.host.clientHeight || 74), 0.1, 40);
+    camera.position.set(2.5, 1.7, 3.6);
+    camera.lookAt(0, 0, 0);
+
+    const group = new THREE.Group();
+    scene.add(group);
+
+    const bodyMat = new THREE.MeshStandardMaterial({ color: 0x0a1114, metalness: 0.7, roughness: 0.3 });
+    const body = new THREE.Mesh(new THREE.BoxGeometry(1.25, 0.48, 2.5), bodyMat);
+    body.position.set(0, 0, -0.2);
+    group.add(body);
+
+    const bodyEdges = new THREE.LineSegments(
+      new THREE.EdgesGeometry(body.geometry),
+      new THREE.LineBasicMaterial({ color: 0x8bffc0, transparent: true, opacity: 0.55 })
+    );
+    bodyEdges.position.copy(body.position);
+    group.add(bodyEdges);
+
+    const metalMat = new THREE.MeshStandardMaterial({ color: 0xbfefff, metalness: 0.95, roughness: 0.16 });
+    const connector = new THREE.Mesh(new THREE.BoxGeometry(0.72, 0.28, 0.62), metalMat);
+    connector.position.set(0, 0, 1.43);
+    group.add(connector);
+
+    const tip = new THREE.Mesh(new THREE.BoxGeometry(0.54, 0.1, 0.13), new THREE.MeshStandardMaterial({ color: 0x071013, metalness: 0.4, roughness: 0.5 }));
+    tip.position.set(0, 0, 1.8);
+    group.add(tip);
+
+    const stripe = new THREE.Mesh(
+      new THREE.BoxGeometry(1.26, 0.045, 0.46),
+      new THREE.MeshBasicMaterial({ color: 0x8bffc0 })
+    );
+    stripe.position.set(0, 0.255, -0.5);
+    group.add(stripe);
+
+    const led = new THREE.Mesh(
+      new THREE.BoxGeometry(0.1, 0.1, 0.1),
+      new THREE.MeshBasicMaterial({ color: 0x8bffc0 })
+    );
+    led.position.set(0.45, 0.27, -1.05);
+    group.add(led);
+    usb3D.led = led;
+
+    const ring = new THREE.Mesh(
+      new THREE.TorusGeometry(0.17, 0.035, 8, 18),
+      new THREE.MeshStandardMaterial({ color: 0x5a7b82, metalness: 0.8, roughness: 0.3 })
+    );
+    ring.position.set(0, 0, -1.52);
+    group.add(ring);
+
+    scene.add(new THREE.AmbientLight(0xbdefff, 0.9));
+    const key = new THREE.DirectionalLight(0xffffff, 1.5);
+    key.position.set(4, 6, 5);
+    scene.add(key);
+    const rim = new THREE.PointLight(0x8bffc0, 8, 12);
+    rim.position.set(-3, 2, -3);
+    scene.add(rim);
+    const top = new THREE.PointLight(0x5ff3ff, 5, 10);
+    top.position.set(2, 4, 2);
+    scene.add(top);
+
+    usb3D.renderer = renderer;
+    usb3D.scene = scene;
+    usb3D.camera = camera;
+    usb3D.group = group;
+    usb3D.ready = true;
+    resizeUsb3D();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resizeUsb3D() {
+  if (!usb3D.ready || !usb3D.host) return;
+  const w = usb3D.host.clientWidth || 154;
+  const h = usb3D.host.clientHeight || 74;
+  usb3D.renderer.setSize(w, h, false);
+  usb3D.camera.aspect = w / h;
+  usb3D.camera.updateProjectionMatrix();
+}
+
+function updateUsb3D(d) {
+  const box = $('#usbModel');
+  if (!box) return;
+  if (!d) {
+    box.classList.add('hidden');
+    stopUsb3D();
+    return;
+  }
+  box.classList.remove('hidden');
+  if (!ensureUsb3D()) return;
+  const label = $('#usbModelLabel');
+  if (label) label.textContent = `${d.letter} ${d.volumeName || 'U盘'}`;
+  const risk = (Number(d.suspiciousCount) || 0) > 0;
+  usb3D.risk = risk;
+  if (usb3D.led) usb3D.led.material.color.set(risk ? 0xff4b5f : 0x8bffc0);
+  usb3D.speed = (d.readBps || 0) + (d.writeBps || 0);
+  resizeUsb3D();
+  if (usb3D.visible) startUsb3D();
+}
+
+function startUsb3D() {
+  if (!usb3D.ready || !usb3D.visible || usb3D.raf) return;
+  usb3D.raf = requestAnimationFrame(animateUsb3D);
+}
+
+function stopUsb3D() {
+  if (usb3D.raf) cancelAnimationFrame(usb3D.raf);
+  usb3D.raf = 0;
+}
+
+function animateUsb3D() {
+  if (!usb3D.visible || !usb3D.ready) {
+    usb3D.raf = 0;
+    return;
+  }
+  usb3D.raf = requestAnimationFrame(animateUsb3D);
+  const boost = Math.min(0.025, usb3D.speed / 80 / 1024 / 1024);
+  usb3D.group.rotation.y += 0.006 + boost;
+  if (usb3D.led) {
+    const pulse = 0.9 + Math.sin(performance.now() / 260) * 0.25;
+    usb3D.led.scale.setScalar(pulse);
+  }
+  usb3D.renderer.render(usb3D.scene, usb3D.camera);
+}
+
+/* ------------------------------ 目录加载 ------------------------------ */
+
+async function loadDir(p, opts = {}) {
+  const scope = opts.scope || state.scope || 'local';
+  if (!p) {
+    state.scope = scope;
+    updateScopeTabs();
+  } else if (state.status) {
+    const letter = String(p).slice(0, 2).toUpperCase();
+    const drive = state.status.drives.find((d) => d.letter === letter);
+    if (drive) {
+      state.scope = drive.removable ? 'usb' : 'local';
+      updateScopeTabs();
+    }
+  }
+  const token = ++state.reqToken;
+  try {
+    let url = '/api/dir';
+    const params = [];
+    if (p) params.push('path=' + encodeURIComponent(p));
+    else params.push('scope=' + encodeURIComponent(scope));
+    if (opts.nocache) params.push('nocache=1');
+    if (params.length) url += '?' + params.join('&');
+    const res = await fetch(url, { cache: 'no-store' });
+    const data = await res.json();
+    if (token !== state.reqToken) return;
+    if (!res.ok) {
+      toast(data.error || '无法读取目录');
+      return;
+    }
+    const previousPath = state.path;
+    state.listing = data;
+    state.path = data.path;
+    if (previousPath !== data.path) resetChartZoom(false);
+    state.lastTableHtml = '';
+    hideSearch();
+    render();
+    if (!opts.silent) {
+      document.querySelector('.table-scroll').scrollTop = 0;
+    }
+  } catch (err) {
+    if (token === state.reqToken) toast('连接服务失败：' + err.message);
+  }
+}
+
+function render() {
+  if (!state.listing) return;
+  renderBreadcrumb();
+  updateHeadings();
+  renderChart();
+  renderTable();
+}
+
+function updateHeadings() {
+  const L = state.listing;
+  if (!L) return;
+  const usbScope = L.overview ? (L.overviewScope === 'usb' || state.scope === 'usb') : state.scope === 'usb';
+  const baseTitle = L.overview ? (usbScope ? '外部 U 盘总览' : '磁盘总览') : L.path;
+  const title = state.viewNeural ? `星图 · ${baseTitle}` : baseTitle;
+  $('#vizTitle').textContent = title;
+  $('#tableTitle').textContent = baseTitle;
+
+  let extra = '';
+  if (L.scanning) extra = ' · 正在统计，数字还在变化';
+  if (L.truncated) extra += ` · 仅显示前 ${fmtNum(L.children.length)} 项（共 ${fmtNum(L.totalChildren)} 项）`;
+
+  $('#vizSub').textContent = state.viewNeural
+    ? '星图 · 每颗粒子 = 一个文件 · 形状 = 格式 · 拖拽旋转 / 滚轮缩放'
+    : L.overview
+      ? (usbScope ? '每个矩形 = 一个外部 U 盘，面积 = U 盘里的文件大小' : '每个矩形 = 一个本地磁盘，面积 = 磁盘里的文件大小')
+      : `面积 = 大小 · ${fmtBytes(L.size)} · ${fmtNum(L.files)} 个文件${extra}`;
+
+  $('#tableSub').textContent = L.overview
+    ? (usbScope
+        ? `${fmtBytes(L.size)} · ${fmtNum(L.files)} 个文件 · 点击 U 盘进入，查看所有文件`
+        : `${fmtBytes(L.size)} · ${fmtNum(L.files)} 个文件 · 点击磁盘进入`)
+    : `${fmtBytes(L.size)} · ${fmtNum(L.files)} 个文件 · ${fmtNum(L.totalChildren)} 个项目${extra}`;
+
+  $('#tableFoot').textContent = L.overview
+    ? (usbScope
+        ? `共 ${fmtNum(L.children.length)} 个外部 U 盘 · 合计 ${fmtBytes(L.size)} · ${fmtNum(L.files)} 个文件`
+        : `共 ${fmtNum(L.children.length)} 个本地磁盘 · 合计 ${fmtBytes(L.size)} · ${fmtNum(L.files)} 个文件`)
+    : `当前目录 ${fmtNum(L.totalChildren)} 个项目 · 合计 ${fmtBytes(L.size)} · ${fmtNum(L.files)} 个文件`;
+
+  $('#tableHint').textContent = L.overview
+    ? (usbScope ? '点击 U 盘进入，查看 U 盘里的所有文件' : '点击磁盘卡片进入')
+    : '单击查看详情 · 双击文件直接打开';
+}
+
+function renderBreadcrumb() {
+  const bc = $('#breadcrumb');
+  const L = state.listing;
+  if (!L || L.overview) {
+    bc.innerHTML = `<button class="root-btn current" data-path="">${state.scope === 'usb' ? '外部 U 盘' : '磁盘'}</button>`;
+    return;
+  }
+  const p = L.path;
+  const items = [{ label: state.scope === 'usb' ? '外部 U 盘' : '磁盘', path: '' }];
+  const root = p.slice(0, 3);
+  items.push({ label: p.slice(0, 2), path: root });
+  let acc = root;
+  const rest = p.slice(3).split('\\').filter(Boolean);
+  for (const seg of rest) {
+    acc = acc.endsWith('\\') ? acc + seg : acc + '\\' + seg;
+    items.push({ label: seg, path: acc });
+  }
+  bc.innerHTML = items.map((it, i) => {
+    const cur = i === items.length - 1;
+    return `${i ? '<span class="sep">›</span>' : ''}<button class="${cur ? 'current' : ''} ${i === 0 ? 'root-btn' : ''}" data-path="${esc(it.path)}" title="${esc(it.path || (state.scope === 'usb' ? '外部 U 盘总览' : '磁盘总览'))}">${esc(it.label)}</button>`;
+  }).join('');
+}
+
+/* ------------------------------ 图表 ------------------------------ */
+
+function setupChart() {
+  const ro = new ResizeObserver(() => {
+    clampChartView();
+    drawChart();
+  });
+  ro.observe(chart.wrap);
+
+  const canvas = chart.canvas;
+
+  canvas.addEventListener('mousemove', (e) => {
+    if (chart.view.dragging) {
+      const dx = e.clientX - chart.view.lastX;
+      const dy = e.clientY - chart.view.lastY;
+      chart.view.lastX = e.clientX;
+      chart.view.lastY = e.clientY;
+      if (dx || dy) {
+        chart.view.ox += dx;
+        chart.view.oy += dy;
+        chart.view.moved = true;
+        clampChartView();
+        drawChart();
+        hideTooltip();
+      }
+      return;
+    }
+    const rect = canvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const hit = chart.rects.find((r) => x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) || null;
+    if (hit !== chart.hover) {
+      chart.hover = hit;
+      drawChart();
+    }
+    if (hit) showTooltip(e, hit.item);
+    else hideTooltip();
+  });
+
+  canvas.addEventListener('mousedown', (e) => {
+    if (chart.view.scale <= 1) return;
+    chart.view.dragging = true;
+    chart.view.moved = false;
+    chart.view.lastX = e.clientX;
+    chart.view.lastY = e.clientY;
+    canvas.classList.add('dragging');
+    e.preventDefault();
+  });
+
+  window.addEventListener('mouseup', () => {
+    if (!chart.view.dragging) return;
+    chart.view.dragging = false;
+    canvas.classList.remove('dragging');
+    setTimeout(() => {
+      chart.view.moved = false;
+    }, 0);
+  });
+
+  canvas.addEventListener('mouseleave', () => {
+    chart.hover = null;
+    hideTooltip();
+    drawChart();
+  });
+
+  canvas.addEventListener('click', () => {
+    if (chart.view.moved) {
+      chart.view.moved = false;
+      return;
+    }
+    const item = chart.hover && chart.hover.item;
+    if (!item) return;
+    if (item.isOther) return;
+    if (item.isDir || item.isDrive) loadDir(item.path);
+    else openFileDetail(item);
+  });
+
+  canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const rect = canvas.getBoundingClientRect();
+    const factor = e.deltaY < 0 ? 1.2 : 0.83;
+    zoomChartAt(e.clientX - rect.left, e.clientY - rect.top, factor);
+  }, { passive: false });
+
+  $('#zoomIn').addEventListener('click', () => {
+    zoomChartAt(canvas.clientWidth / 2, canvas.clientHeight / 2, 1.25);
+  });
+  $('#zoomOut').addEventListener('click', () => {
+    zoomChartAt(canvas.clientWidth / 2, canvas.clientHeight / 2, 0.8);
+  });
+  $('#zoomReset').addEventListener('click', () => resetChartZoom(true));
+
+  $('#view2d').addEventListener('click', () => setViewMode('2d'));
+  $('#view3d').addEventListener('click', () => setViewMode('3d'));
+  $('#viewNeural').addEventListener('click', () => setViewMode('neural'));
+  $('#threeAuto').addEventListener('click', () => {
+    if (!three.ready) return;
+    three.auto = !three.auto;
+    $('#threeAuto').classList.toggle('active', three.auto);
+  });
+  $('#threeReset').addEventListener('click', () => reset3DView());
+}
+
+function clampChartView() {
+  const v = chart.view;
+  const cv = chart.canvas;
+  if (!cv) return;
+  const w = cv.clientWidth;
+  const h = cv.clientHeight;
+  if (v.scale <= 1.001) {
+    v.scale = 1;
+    v.ox = 0;
+    v.oy = 0;
+  } else {
+    const cw = w * v.scale;
+    const ch = h * v.scale;
+    v.ox = Math.min(0, Math.max(w - cw, v.ox));
+    v.oy = Math.min(0, Math.max(h - ch, v.oy));
+  }
+  const label = $('#zoomReset');
+  if (label) label.textContent = v.scale === 1 ? '1:1' : Math.round(v.scale * 100) + '%';
+  cv.classList.toggle('zoomed', v.scale > 1);
+}
+
+function zoomChartAt(px, py, factor) {
+  const v = chart.view;
+  const oldScale = v.scale;
+  const newScale = Math.max(1, Math.min(8, oldScale * factor));
+  const bx = (px - v.ox) / oldScale;
+  const by = (py - v.oy) / oldScale;
+  v.scale = newScale;
+  v.ox = px - bx * newScale;
+  v.oy = py - by * newScale;
+  clampChartView();
+  drawChart();
+}
+
+function resetChartZoom(draw) {
+  chart.view.scale = 1;
+  chart.view.ox = 0;
+  chart.view.oy = 0;
+  chart.view.moved = false;
+  clampChartView();
+  if (draw) drawChart();
+}
+
+function buildChartItems() {
+  const L = state.listing;
+  if (!L) return [];
+  let items = L.children
+    .filter((c) => c.size != null && c.size > 0)
+    .map((c) => ({ ...c, value: c.size }))
+    .sort((a, b) => b.value - a.value);
+
+  const MAX = 280;
+  if (items.length > MAX) {
+    const rest = items.slice(MAX);
+    const sum = rest.reduce((s, c) => s + c.value, 0);
+    items = items.slice(0, MAX);
+    if (sum > 0) {
+      items.push({
+        name: `其他 ${rest.length} 项`,
+        size: sum,
+        value: sum,
+        isDir: false,
+        isOther: true,
+        drive: items[0] ? items[0].drive : '',
+        path: null,
+      });
+    }
+  }
+  return items;
+}
+
+function renderChart() {
+  chart.items = buildChartItems();
+  chart.hover = null;
+  const empty = $('#chartEmpty');
+  if (!chart.items.length) {
+    empty.classList.remove('hidden');
+    empty.textContent = state.listing && state.listing.scanning
+      ? '索引正在建立，稍候即可看到大小分布…'
+      : '此目录没有已索引的文件';
+    chart.rects = [];
+    const ctx = chart.ctx;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, chart.canvas.width, chart.canvas.height);
+  } else {
+    empty.classList.add('hidden');
+  }
+
+  const drives = [...new Set(chart.items.map((i) => i.drive).filter(Boolean))].slice(0, 8);
+  $('#legend').innerHTML = drives
+    .map((d) => `<span class="lg"><i class="sw" style="background:${driveColor(d)}"></i>${esc(d)}</span>`)
+    .join('');
+
+  drawChart();
+
+  if (state.view3d) {
+    if (three.lastPath !== state.path) {
+      three.lastPath = state.path;
+      build3D(true);
+    } else {
+      schedule3D();
+    }
+  } else if (state.viewNeural) {
+    if (neural.lastPath !== state.path || neural.lastScope !== state.scope) {
+      neural.lastPath = state.path;
+      neural.lastScope = state.scope;
+      buildNeural(true);
+    } else {
+      scheduleNeural();
+    }
+  }
+}
+
+function layoutTreemap(items, x, y, w, h) {
+  const rects = [];
+  if (!items.length || w <= 0 || h <= 0) return rects;
+  const total = items.reduce((s, i) => s + i.value, 0);
+  if (!total) return rects;
+  const scale = (w * h) / total;
+  let rest = items.map((i) => ({ item: i, area: i.value * scale }));
+  let rx = x;
+  let ry = y;
+  let rw = w;
+  let rh = h;
+
+  const worst = (row, side) => {
+    let sum = 0;
+    for (const it of row) sum += it.area;
+    const t = sum / side;
+    let worstRatio = 0;
+    for (const it of row) {
+      const other = it.area / t;
+      const ratio = Math.max(t / other, other / t);
+      if (ratio > worstRatio) worstRatio = ratio;
+    }
+    return worstRatio;
+  };
+
+  while (rest.length) {
+    const side = Math.min(rw, rh);
+    if (side <= 0) break;
+    let count = 1;
+    let best = worst([rest[0]], side);
+    while (count < rest.length) {
+      const cand = rest.slice(0, count + 1);
+      const ratio = worst(cand, side);
+      if (ratio > best * 1.02) break;
+      best = ratio;
+      count += 1;
+    }
+    const row = rest.slice(0, count);
+    rest = rest.slice(count);
+    let rowArea = 0;
+    for (const it of row) rowArea += it.area;
+    if (rowArea <= 0) continue;
+
+    if (rw >= rh) {
+      const sw = rowArea / rh;
+      let cy = ry;
+      for (const it of row) {
+        const ih = it.area / sw;
+        rects.push({ item: it.item, x: rx, y: cy, w: sw, h: ih });
+        cy += ih;
+      }
+      rx += sw;
+      rw -= sw;
+    } else {
+      const sh = rowArea / rw;
+      let cx = rx;
+      for (const it of row) {
+        const iw = it.area / sh;
+        rects.push({ item: it.item, x: cx, y: ry, w: iw, h: sh });
+        cx += iw;
+      }
+      ry += sh;
+      rh -= sh;
+    }
+  }
+  return rects;
+}
+
+function roundRectPath(ctx, x, y, w, h, r) {
+  const rr = Math.max(0, Math.min(r, w / 2, h / 2));
+  ctx.beginPath();
+  ctx.moveTo(x + rr, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rr);
+  ctx.arcTo(x + w, y + h, x, y + h, rr);
+  ctx.arcTo(x, y + h, x, y, rr);
+  ctx.arcTo(x, y, x + w, y, rr);
+  ctx.closePath();
+}
+
+function fitText(ctx, text, maxWidth) {
+  if (!text) return '';
+  if (ctx.measureText(text).width <= maxWidth) return text;
+  let t = text;
+  while (t.length > 1 && ctx.measureText(t + '…').width > maxWidth) t = t.slice(0, -1);
+  return t + '…';
+}
+
+function drawChart() {
+  const canvas = chart.canvas;
+  if (!canvas) return;
+  const w = canvas.clientWidth;
+  const h = canvas.clientHeight;
+  if (!w || !h) return;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+  }
+  const ctx = chart.ctx;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  if (!chart.items.length) return;
+
+  const pad = 8;
+  const baseRects = layoutTreemap(chart.items, pad, pad, w - pad * 2, h - pad * 2);
+  const view = chart.view;
+  const rects = [];
+  for (const base of baseRects) {
+    const x = base.x * view.scale + view.ox;
+    const y = base.y * view.scale + view.oy;
+    const rw = base.w * view.scale;
+    const rh = base.h * view.scale;
+    if (x + rw < 0 || y + rh < 0 || x > w || y > h) continue;
+    rects.push({ item: base.item, x, y, w: rw, h: rh });
+  }
+  chart.rects = rects;
+
+  const hashName = (s) => {
+    let n = 0;
+    for (const ch of String(s)) n = (n * 31 + ch.charCodeAt(0)) >>> 0;
+    return n;
+  };
+
+  for (const r of rects) {
+    const item = r.item;
+    const color = item.isOther ? '#7f8da8' : driveColor(item.drive);
+    const hovered = !!chart.hover && chart.hover.item === item;
+    const tint = hashName(item.name);
+    const alpha = item.isDrive
+      ? 0.3
+      : item.isDir
+        ? 0.25 + (tint % 5) * 0.03
+        : 0.15 + (tint % 3) * 0.025;
+    const x = r.x + 1;
+    const y = r.y + 1;
+    const rw = Math.max(0, r.w - 2);
+    const rh = Math.max(0, r.h - 2);
+    if (rw < 2 || rh < 2) continue;
+
+    roundRectPath(ctx, x, y, rw, rh, 4);
+    ctx.fillStyle = hexA(color, hovered ? alpha + 0.16 : alpha);
+    ctx.fill();
+    if (hovered) {
+      ctx.fillStyle = 'rgba(255,255,255,0.07)';
+      ctx.fill();
+    }
+    ctx.strokeStyle = hovered ? hexA(color, 0.85) : 'rgba(255,255,255,0.07)';
+    ctx.lineWidth = hovered ? 1.4 : 1;
+    ctx.stroke();
+
+    if (rw < 34 || rh < 20) continue;
+
+    ctx.save();
+    roundRectPath(ctx, x, y, rw, rh, 4);
+    ctx.clip();
+    const textX = x + 7;
+    const maxText = rw - 12;
+    ctx.textBaseline = 'top';
+
+    if (item.isDrive && rw >= 130 && rh >= 86) {
+      const cx = x + rw / 2;
+      ctx.textAlign = 'center';
+      ctx.fillStyle = 'rgba(242,247,255,0.97)';
+      ctx.font = '700 32px "Segoe UI", "Microsoft YaHei", sans-serif';
+      ctx.fillText(item.name, cx, y + rh / 2 - 48);
+      ctx.fillStyle = '#dce8ff';
+      ctx.font = '600 15px "Segoe UI", "Microsoft YaHei", sans-serif';
+      ctx.fillText(`已索引 ${fmtBytes(item.size)}`, cx, y + rh / 2 - 2);
+      if (item.capacity) {
+        ctx.fillStyle = 'rgba(214,228,250,0.66)';
+        ctx.font = '11.5px "Segoe UI", "Microsoft YaHei", sans-serif';
+        const used = item.capacity - (item.free || 0);
+        ctx.fillText(
+          `磁盘已用 ${fmtBytes(used)} / ${fmtBytes(item.capacity)} · 剩余 ${fmtBytes(item.free)}`,
+          cx,
+          y + rh / 2 + 26
+        );
+      }
+      ctx.textAlign = 'left';
+      ctx.restore();
+      continue;
+    }
+
+    if (rw >= 64 && rh >= 42) {
+      ctx.fillStyle = 'rgba(238,245,255,0.95)';
+      ctx.font = '600 12px "Segoe UI", "Microsoft YaHei", sans-serif';
+      const name = fitText(ctx, item.name, maxText);
+      ctx.fillText(name, textX, y + 6);
+
+      ctx.font = '500 10.5px "Segoe UI", "Microsoft YaHei", sans-serif';
+      ctx.fillStyle = 'rgba(214,228,250,0.75)';
+      const label = item.isOther
+        ? fmtBytes(item.size)
+        : `${fmtBytes(item.size)} · ${item.drive || ''}`;
+      ctx.fillText(fitText(ctx, label, maxText), textX, y + 22);
+    } else if (rw >= 38 && rh >= 22) {
+      ctx.fillStyle = 'rgba(232,241,255,0.92)';
+      ctx.font = '600 10.5px "Segoe UI", "Microsoft YaHei", sans-serif';
+      ctx.fillText(fitText(ctx, item.name, maxText), textX, y + 5);
+    }
+    ctx.restore();
+  }
+}
+
+function showTooltip(e, item) {
+  const tip = $('#tooltip');
+  const wrapRect = chart.wrap.getBoundingClientRect();
+  const x = e.clientX - wrapRect.left;
+  const y = e.clientY - wrapRect.top;
+
+  const drive = item.drive ? `<span class="tt-drive">${esc(item.drive)}</span>` : '';
+  const meta = item.isDir
+    ? `${fmtNum(item.files)} 个文件 · ${fmtNum(item.dirs)} 个文件夹`
+    : item.isOther
+      ? `其余 ${item.name.replace(/[^\d]/g, '')} 个项目的合计`
+      : '文件';
+  const pathLine = item.path ? `<div class="tt-row">${esc(item.path)}</div>` : '';
+  tip.innerHTML = `
+    <div class="tt-name">${esc(item.name)}${drive}</div>
+    <div class="tt-size">${fmtBytes(item.size)}<small>${fmtNum(item.size)} 字节</small></div>
+    <div class="tt-row">${meta}</div>
+    ${pathLine}
+    ${item.isDir || item.isDrive ? '<div class="tt-row" style="color:#8fb4ff">点击进入 →</div>' : ''}
+  `;
+  tip.classList.remove('hidden');
+
+  const tw = tip.offsetWidth;
+  const th = tip.offsetHeight;
+  let left = x + 16;
+  let top = y + 16;
+  if (left + tw > chart.wrap.clientWidth - 6) left = x - tw - 14;
+  if (top + th > chart.wrap.clientHeight - 6) top = y - th - 14;
+  tip.style.left = Math.max(4, left) + 'px';
+  tip.style.top = Math.max(4, top) + 'px';
+}
+
+function hideTooltip() {
+  $('#tooltip').classList.add('hidden');
+}
+
+/* ------------------------------ 表格 ------------------------------ */
+
+function setSort(key) {
+  if (state.sortKey === key) state.sortDir *= -1;
+  else {
+    state.sortKey = key;
+    state.sortDir = key === 'name' ? 1 : -1;
+  }
+  renderTable();
+}
+
+function sortRows(rows) {
+  const key = state.sortKey;
+  const dir = state.sortDir;
+  rows.sort((a, b) => {
+    if (key === 'name') return dir * a.name.localeCompare(b.name, 'zh-CN');
+    if (key === 'drive') return dir * String(a.drive).localeCompare(String(b.drive));
+    if (key === 'mtime') return dir * ((a.mtime || 0) - (b.mtime || 0));
+    return dir * ((a.size || 0) - (b.size || 0));
+  });
+  return rows;
+}
+
+function renderTable() {
+  const L = state.listing;
+  const tbody = $('#tableBody');
+  if (!L) return;
+  const rows = sortRows(L.children.slice());
+  const totalSize = rows.reduce((s, c) => s + (c.size || 0), 0) || L.size || 1;
+
+  const html = rows.map((c) => {
+    const color = driveColor(c.drive);
+    const pct = c.size != null ? Math.min(100, (c.size / totalSize) * 100) : 0;
+    const isDir = !!c.isDir;
+    const icon = isDir ? (c.isDrive ? ICONS.drive : ICONS.folder) : ICONS.file;
+    const name = c.name;
+    const pending = c.size == null || (isDir && c.state === 'queued' && !c.size);
+    const sizeHtml = pending
+      ? '<div class="size-main pending" data-tip="这个文件夹还在统计中，大小暂时没有算完。">待统计</div>'
+      : `<div class="size-main" data-tip="${esc(`这个文件有 ${fmtBytes(c.size)} 大。\n${isDir ? '文件夹的大小是里面所有文件加起来的大小。' : ''}1 GB 等于 1024 MB。`)}">${fmtBytes(c.size)}</div><div class="size-exact">${fmtNum(c.size)} 字节</div>`;
+    const files = isDir ? (c.files == null ? '—' : fmtNum(c.files)) : '1';
+    const filesTip = isDir
+      ? `这个文件夹里一共有 ${c.files == null ? '未知' : fmtNum(c.files)} 个文件。`
+      : '这是一个文件，所以数量是 1。';
+    const mtime = isDir && !c.mtime ? '—' : fmtDateTime(c.mtime);
+    const mtimeTip = c.mtime ? `最后一次修改是在 ${fmtDateTime(c.mtime)}。` : '暂时没有记录修改时间。';
+    const pctTip = `这个文件或文件夹，占当前目录总大小的 ${pct.toFixed(1)}%。`;
+    return `
+      <tr data-path="${esc(c.path)}" data-dir="${isDir ? 1 : 0}" data-name="${esc(name)}"
+          data-size="${c.size == null ? 0 : c.size}" data-mtime="${c.mtime || 0}" data-drive="${esc(c.drive)}">
+        <td>
+          <div class="td-name">
+            <span class="ficon ${isDir ? '' : 'file'}" style="${isDir ? `color:${color};background:${hexA(color, 0.13)}` : ''}">${icon}</span>
+            <div class="name-text">
+              <div class="name-main" title="${esc(name)}" data-tip="${esc(`${isDir ? '文件夹' : '文件'}：${name}\n完整路径：${c.path}\n放在：${c.drive || '未知'} 磁盘`)}">${esc(name)}</div>
+              <div class="name-path" title="${esc(c.path)}">${esc(c.path)}</div>
+            </div>
+          </div>
+        </td>
+        <td class="col-size">${sizeHtml}</td>
+        <td><span class="drive-badge" data-tip="${esc(`这个文件放在 ${c.drive || '未知'} 磁盘。`)}" style="color:${color};background:${hexA(color, 0.12)};border-color:${hexA(color, 0.26)}"><i class="drive-dot" style="background:${color}"></i>${esc(c.drive || '—')}</span></td>
+        <td class="col-files"><span data-tip="${esc(filesTip)}">${files}</span></td>
+        <td>
+          <div class="share">
+            <div class="share-bar"><i style="width:${pct.toFixed(1)}%;background:${color}"></i></div>
+            <span class="share-text" data-tip="${esc(pctTip)}">${pct.toFixed(1)}%</span>
+          </div>
+        </td>
+        <td class="td-time" data-tip="${esc(mtimeTip)}">${mtime}</td>
+      </tr>`;
+  }).join('');
+
+  if (html !== state.lastTableHtml) {
+    state.lastTableHtml = html;
+    tbody.innerHTML = html;
+  }
+
+  $$('.file-table th.sortable').forEach((th) => {
+    const active = th.dataset.sort === state.sortKey;
+    th.classList.toggle('active', active);
+    const arrow = th.querySelector('.arrow');
+    if (arrow) arrow.remove();
+    if (active) {
+      const span = document.createElement('span');
+      span.className = 'arrow';
+      span.textContent = state.sortDir === 1 ? '↑' : '↓';
+      th.appendChild(span);
+    }
+  });
+}
+
+/* ------------------------------ 实时变化 ------------------------------ */
+
+function pushFeed(items) {
+  if (!Array.isArray(items) || !items.length) return;
+  for (const it of items) {
+    if (!it || !it.path) continue;
+    state.feed.unshift(it);
+  }
+  if (state.feed.length > 100) state.feed.length = 100;
+  renderFeed();
+}
+
+function renderFeed() {
+  const box = $('#feed');
+  $('#feedCount').textContent = fmtNum(state.feed.length);
+  if (!state.feed.length) {
+    box.innerHTML = '<div class="feed-empty">文件的新增、修改、删除会实时出现在这里。</div>';
+    return;
+  }
+  const html = state.feed.slice(0, 60).map((it) => {
+    const deleted = it.kind === 'delete';
+    const isDir = it.kind === 'dir';
+    const sizeText = deleted
+      ? '已删除'
+      : isDir
+        ? '文件夹'
+        : fmtBytes(it.size);
+    const color = driveColor(it.drive);
+    return `
+      <div class="feed-item ${deleted ? 'del' : ''}">
+        <span class="ft">${fmtClock(it.time)}</span>
+        <span class="fdr"><span class="drive-badge" style="color:${color};background:${hexA(color, 0.1)};border-color:${hexA(color, 0.22)};font-size:9.5px;padding:1px 5px">${esc(it.drive || '')}</span></span>
+        <div class="feed-main">
+          <div class="feed-name" title="${esc(it.path)}">${esc(it.name)}</div>
+          <div class="feed-meta"><span class="fsz">${sizeText}</span> · ${esc(it.path)}</div>
+        </div>
+      </div>`;
+  }).join('');
+  box.innerHTML = html;
+  box.scrollTop = 0;
+}
+
+function tick() {
+  const s = state.status;
+  const now = Date.now();
+  if (!s || now - (s.now || 0) > 5000) {
+    refreshStatusFallback();
+  }
+  if (!s || !s.scanning) return;
+  if (!state.listing || state.listing.overview || !state.path) return;
+  if (now - state.lastAutoRefresh > 4500) {
+    state.lastAutoRefresh = now;
+    loadDir(state.path, { silent: true });
+  }
+}
+
+let lastFallbackAt = 0;
+
+async function refreshStatusFallback() {
+  if (Date.now() - lastFallbackAt < 4000) return;
+  lastFallbackAt = Date.now();
+  try {
+    const res = await fetch('/api/status', { cache: 'no-store' });
+    if (res.ok) applyStatus(await res.json());
+  } catch {}
+}
+
+function onInvalidate(data) {
+  if (!data || !Array.isArray(data.paths) || !state.path) return;
+  const related = data.paths.some((p) => within(state.path, p) || within(p, state.path));
+  if (!related) return;
+  clearTimeout(state.refreshTimer);
+  state.refreshTimer = setTimeout(() => {
+    loadDir(state.path, { silent: true });
+  }, 300);
+}
+
+/* ------------------------------ 搜索 ------------------------------ */
+
+async function doSearch(q) {
+  try {
+    const res = await fetch('/api/search?q=' + encodeURIComponent(q));
+    const data = await res.json();
+    renderSearchResults(data, q);
+  } catch {
+    hideSearch();
+  }
+}
+
+function renderSearchResults(data, q) {
+  const box = $('#searchResults');
+  const dirs = data.dirs || [];
+  const files = data.files || [];
+  if (!dirs.length && !files.length) {
+    box.innerHTML = `<div class="sr-empty">没有找到包含 “${esc(q)}” 的项目</div>`;
+    box.classList.remove('hidden');
+    return;
+  }
+  let html = '';
+  if (dirs.length) {
+    html += '<div class="sr-group">文件夹</div>';
+    html += dirs.map((d) => `
+      <div class="sr-item" data-dir="1" data-path="${esc(d.path)}" data-name="${esc(d.name)}" title="${esc(d.path)}">
+        <span class="ficon" style="width:20px;height:20px;color:${driveColor(d.drive)};background:${hexA(driveColor(d.drive), 0.13)}">${ICONS.folder}</span>
+        <span class="nm">${esc(d.path)}</span>
+        <span class="sz">${fmtBytes(d.size)}</span>
+      </div>`).join('');
+  }
+  if (files.length) {
+    html += '<div class="sr-group">大文件</div>';
+    html += files.map((f) => `
+      <div class="sr-item" data-dir="0" data-path="${esc(f.path)}" data-name="${esc(f.name)}" data-size="${f.size}" data-drive="${esc(f.drive)}" data-mtime="${f.mtime || 0}" title="${esc(f.path)}">
+        <span class="ficon file" style="width:20px;height:20px">${ICONS.file}</span>
+        <span class="nm">${esc(f.path)}</span>
+        <span class="sz">${fmtBytes(f.size)}</span>
+      </div>`).join('');
+  }
+  box.innerHTML = html;
+  box.classList.remove('hidden');
+}
+
+function hideSearch() {
+  $('#searchResults').classList.add('hidden');
+}
+
+/* ------------------------------ 弹窗 ------------------------------ */
+
+function openModal(title, sub, bodyHtml, kind) {
+  $('#modalTitle').textContent = title;
+  $('#modalSub').textContent = sub;
+  $('#modalBody').innerHTML = bodyHtml;
+  $('#modal').classList.remove('hidden');
+  state.modalKind = kind || null;
+}
+
+function closeModal() {
+  $('#modal').classList.add('hidden');
+  state.modalKind = null;
+  state.history.hoverIndex = -1;
+}
+
+/* ------------------------------ 文件类型统计 ------------------------------ */
+
+async function openTypes() {
+  try {
+    const res = await fetch('/api/types?limit=200', { cache: 'no-store' });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || '读取失败');
+    const types = data.types || [];
+    if (!types.length) {
+      openModal('文件类型统计', '索引尚未建立完成', '<div class="sr-empty">暂时没有可统计的文件，请稍候…</div>', 'types');
+      return;
+    }
+    const total = Math.max(1, data.totalBytes);
+    const rows = types.map((t, i) => {
+      const pct = (t.bytes / total) * 100;
+      const color = PALETTE[i % PALETTE.length];
+      const ext = t.ext === '(无扩展名)' ? '无扩展名' : '.' + t.ext;
+      return `<div class="type-row">
+        <span class="type-ext" title="${esc(ext)}">${esc(ext)}</span>
+        <div class="type-bar"><i style="width:${Math.max(0.4, pct).toFixed(2)}%;background:${color}"></i></div>
+        <span class="type-size">${fmtBytes(t.bytes)}</span>
+        <span class="type-pct">${pct.toFixed(1)}%</span>
+        <span class="type-files">${fmtNum(t.files)} 个</span>
+      </div>`;
+    }).join('');
+
+    const body = `
+      <div class="types-summary">
+        <div class="ts"><b>${fmtBytes(data.totalBytes)}</b><span>已统计总大小</span></div>
+        <div class="ts"><b>${fmtNum(data.totalFiles)}</b><span>文件数量</span></div>
+        <div class="ts"><b>${fmtNum(data.typeCount)}</b><span>扩展名种类</span></div>
+      </div>
+      <div class="type-head"><span>扩展名</span><span></span><span>大小</span><span>占比</span><span>文件数</span></div>
+      ${rows}
+    `;
+    const totalIndex = state.status ? state.status.totals.bytes : data.totalBytes;
+    openModal(
+      '文件类型统计',
+      `按扩展名聚合 · 当前索引合计 ${fmtBytes(totalIndex)} · 共 ${fmtNum(data.totalFiles)} 个文件`,
+      body,
+      'types'
+    );
+  } catch (err) {
+    toast('加载类型统计失败：' + err.message);
+  }
+}
+
+/* ------------------------------ 历史趋势 ------------------------------ */
+
+const HISTORY_RANGES = [
+  [1, '1 小时'],
+  [6, '6 小时'],
+  [24, '24 小时'],
+  [168, '7 天'],
+];
+
+function historyShell(hours) {
+  const tabs = HISTORY_RANGES.map(
+    ([h, label]) => `<button type="button" data-range="${h}" class="${h === hours ? 'active' : ''}">${label}</button>`
+  ).join('');
+  return `
+    <div class="hist-toolbar">
+      <div class="range-tabs" id="histRanges">${tabs}</div>
+      <div class="hist-legend" id="histLegend"></div>
+    </div>
+    <div class="hist-summary" id="histSummary"></div>
+    <div class="hist-wrap" id="histWrap">
+      <canvas id="historyCanvas"></canvas>
+      <div class="chart-tip hidden" id="histTip"></div>
+    </div>
+    <div class="hist-note" id="histNote">正在读取历史数据…</div>
+  `;
+}
+
+async function openHistory(hours) {
+  const h = hours || state.history.range || 24;
+  state.history.range = h;
+  state.history.points = [];
+  state.history.hoverIndex = -1;
+  state.history.hoverT = null;
+  openModal('历史趋势', '总大小随时间变化 · 每分钟采样一次 · 保留最近 7 天', historyShell(h), 'history');
+  const cv = $('#historyCanvas');
+  if (cv) {
+    cv.addEventListener('mousemove', onHistoryMove);
+    cv.addEventListener('mouseleave', () => {
+      state.history.hoverIndex = -1;
+      hideHistTip();
+      drawHistoryChart();
+    });
+  }
+  await loadHistoryRange(h);
+}
+
+async function loadHistoryRange(hours) {
+  state.history.range = hours;
+  $$('#histRanges button').forEach((b) => b.classList.toggle('active', Number(b.dataset.range) === hours));
+  const note = $('#histNote');
+  if (note) note.textContent = '正在读取历史数据…';
+  try {
+    const res = await fetch('/api/history?hours=' + hours, { cache: 'no-store' });
+    const data = await res.json();
+    if (state.modalKind !== 'history') return;
+    state.history.points = data.points || [];
+    state.history.drives = data.drives || [];
+    state.history.interval = data.intervalSeconds || 60;
+    for (const d of state.history.drives) {
+      if (state.history.series[d] === undefined) state.history.series[d] = true;
+    }
+    state.history.hoverIndex = -1;
+    renderHistoryLegend();
+    renderHistorySummary();
+    updateHistoryNote(data);
+    drawHistoryChart();
+  } catch (err) {
+    if (note) note.textContent = '读取历史数据失败：' + err.message;
+  }
+}
+
+function historySeriesDefs() {
+  const defs = [{ key: 'total', label: '总计', color: '#f0f6ff', get: (p) => p.bytes }];
+  for (const d of state.history.drives) {
+    defs.push({
+      key: d,
+      label: d,
+      color: driveColor(d),
+      get: (p) => (p.drives && p.drives[d] ? p.drives[d].bytes : 0),
+    });
+  }
+  return defs;
+}
+
+function renderHistoryLegend() {
+  const box = $('#histLegend');
+  if (!box) return;
+  const defs = historySeriesDefs();
+  box.innerHTML = defs
+    .map(
+      (d) =>
+        `<span class="chip ${state.history.series[d.key] !== false ? 'on' : ''}" data-series="${esc(d.key)}"><i class="sw" style="background:${d.color}"></i>${esc(d.label)}</span>`
+    )
+    .join('');
+}
+
+function toggleHistorySeries(key) {
+  state.history.series[key] = state.history.series[key] === false;
+  renderHistoryLegend();
+  drawHistoryChart();
+}
+
+function renderHistorySummary() {
+  const box = $('#histSummary');
+  if (!box) return;
+  const pts = state.history.points;
+  const latest = pts.length ? pts[pts.length - 1] : null;
+  const first = pts.length ? pts[0] : null;
+  const current = state.status ? state.status.totals.bytes : latest ? latest.bytes : 0;
+  const files = state.status ? state.status.totals.files : latest ? latest.files : 0;
+  const delta = latest && first ? latest.bytes - first.bytes : 0;
+  const deltaClass = delta >= 0 ? 'up' : 'down';
+  const rangeLabel = HISTORY_RANGES.find(([h]) => h === state.history.range);
+  box.innerHTML = `
+    <div><b>${fmtBytes(current)}</b><span>当前已索引大小</span></div>
+    <div class="delta ${deltaClass}"><b>${delta >= 0 ? '+' : '−'}${fmtBytes(Math.abs(delta))}</b><span>区间变化 · ${rangeLabel ? rangeLabel[1] : ''}</span></div>
+    <div><b>${fmtNum(files)}</b><span>文件数量</span></div>
+    <div><b>${fmtNum(pts.length)}</b><span>采样点</span></div>
+  `;
+}
+
+function updateHistoryNote() {
+  const note = $('#histNote');
+  if (!note) return;
+  const pts = state.history.points;
+  if (!pts.length) {
+    note.textContent = '暂无历史数据：服务运行约 1 分钟后会出现第一个采样点。';
+    return;
+  }
+  note.textContent = `共 ${pts.length} 个采样点 · 每分钟采样一次 · 数据保留 7 天 · 全部保存在本机`;
+}
+
+function downsampleHistory(points, max) {
+  if (points.length <= max) return points;
+  const out = [];
+  const step = (points.length - 1) / (max - 1);
+  for (let i = 0; i < max; i++) out.push(points[Math.round(i * step)]);
+  return out;
+}
+
+function fmtAxisTime(t, hours) {
+  const d = new Date(t);
+  if (hours >= 48) return `${d.getMonth() + 1}/${d.getDate()}`;
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+function drawHistoryChart() {
+  const cv = $('#historyCanvas');
+  if (!cv) return;
+  const wrap = $('#histWrap');
+  const w = wrap.clientWidth;
+  const h = wrap.clientHeight;
+  if (!w || !h) return;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
+    cv.width = Math.round(w * dpr);
+    cv.height = Math.round(h * dpr);
+  }
+  const ctx = cv.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  const pts = state.history.points;
+  if (!pts || pts.length < 2) {
+    ctx.fillStyle = '#64718c';
+    ctx.font = '12px "Segoe UI", "Microsoft YaHei", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('正在积累历史数据…（每分钟采样一次，约 1 分钟后出现曲线）', w / 2, h / 2);
+    return;
+  }
+
+  const defs = historySeriesDefs();
+  let active = defs.filter((d) => state.history.series[d.key] !== false);
+  if (!active.length) active = [defs[0]];
+
+  const sampled = downsampleHistory(pts, 420);
+  let min = Infinity;
+  let max = -Infinity;
+  for (const p of sampled) {
+    for (const d of active) {
+      const v = d.get(p);
+      if (v < min) min = v;
+      if (v > max) max = v;
+    }
+  }
+  if (!isFinite(min)) return;
+  if (max === min) max = min + 1;
+  const pad = (max - min) * 0.12;
+  min = Math.max(0, min - pad);
+  max += pad;
+
+  const m = { l: 68, r: 18, t: 16, b: 30 };
+  const plotW = Math.max(10, w - m.l - m.r);
+  const plotH = Math.max(10, h - m.t - m.b);
+  const t0 = pts[0].t;
+  const t1 = pts[pts.length - 1].t;
+  const span = t1 - t0 || 60000;
+  const xOf = (t) => m.l + ((t - t0) / span) * plotW;
+  const yOf = (v) => m.t + plotH - ((v - min) / (max - min)) * plotH;
+
+  ctx.font = '10px "Segoe UI", "Microsoft YaHei", sans-serif';
+  for (let i = 0; i <= 4; i++) {
+    const y = m.t + plotH - (plotH * i) / 4;
+    ctx.strokeStyle = 'rgba(148, 170, 210, 0.09)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(m.l, y);
+    ctx.lineTo(w - m.r, y);
+    ctx.stroke();
+    ctx.fillStyle = '#64718c';
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(fmtBytes(min + ((max - min) * i) / 4), m.l - 8, y);
+  }
+  for (let i = 0; i <= 4; i++) {
+    const x = m.l + (plotW * i) / 4;
+    const t = t0 + (span * i) / 4;
+    ctx.fillStyle = '#64718c';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillText(fmtAxisTime(t, state.history.range), x, h - m.b + 10);
+  }
+
+  for (const d of active) {
+    if (d.key === 'total') {
+      ctx.beginPath();
+      for (let i = 0; i < sampled.length; i++) {
+        const p = sampled[i];
+        const x = xOf(p.t);
+        const y = yOf(d.get(p));
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.lineTo(xOf(sampled[sampled.length - 1].t), m.t + plotH);
+      ctx.lineTo(xOf(sampled[0].t), m.t + plotH);
+      ctx.closePath();
+      const g = ctx.createLinearGradient(0, m.t, 0, m.t + plotH);
+      g.addColorStop(0, 'rgba(79, 140, 255, 0.22)');
+      g.addColorStop(1, 'rgba(79, 140, 255, 0.01)');
+      ctx.fillStyle = g;
+      ctx.fill();
+    }
+    ctx.beginPath();
+    let started = false;
+    let prevT = 0;
+    for (const p of sampled) {
+      if (started && p.t - prevT > state.history.interval * 1000 * 5) started = false;
+      const x = xOf(p.t);
+      const y = yOf(d.get(p));
+      if (!started) {
+        ctx.moveTo(x, y);
+        started = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+      prevT = p.t;
+    }
+    ctx.strokeStyle = d.color;
+    ctx.lineWidth = d.key === 'total' ? 2.2 : 1.3;
+    ctx.globalAlpha = d.key === 'total' ? 1 : 0.8;
+    ctx.lineJoin = 'round';
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+
+  const hi = state.history.hoverIndex;
+  if (hi >= 0 && pts[hi]) {
+    const p = pts[hi];
+    const x = xOf(p.t);
+    ctx.setLineDash([3, 3]);
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(x, m.t);
+    ctx.lineTo(x, m.t + plotH);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    for (const d of active) {
+      const y = yOf(d.get(p));
+      ctx.beginPath();
+      ctx.arc(x, y, 3, 0, Math.PI * 2);
+      ctx.fillStyle = d.color;
+      ctx.fill();
+      ctx.strokeStyle = '#0a1019';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    }
+  }
+}
+
+function onHistoryMove(e) {
+  const cv = $('#historyCanvas');
+  if (!cv) return;
+  const pts = state.history.points;
+  if (pts.length < 2) return;
+  const rect = cv.getBoundingClientRect();
+  const x = e.clientX - rect.left;
+  const m = { l: 68, r: 18 };
+  const plotW = rect.width - m.l - m.r;
+  if (plotW <= 0) return;
+  const t0 = pts[0].t;
+  const t1 = pts[pts.length - 1].t;
+  const t = t0 + ((x - m.l) / plotW) * (t1 - t0);
+  let best = 0;
+  let bd = Infinity;
+  for (let i = 0; i < pts.length; i++) {
+    const dist = Math.abs(pts[i].t - t);
+    if (dist < bd) {
+      bd = dist;
+      best = i;
+    }
+  }
+  state.history.hoverIndex = best;
+  state.history.hoverT = pts[best].t;
+  drawHistoryChart();
+  showHistTip(e, pts[best]);
+}
+
+function showHistTip(e, point) {
+  const tip = $('#histTip');
+  const wrap = $('#histWrap');
+  if (!tip || !wrap) return;
+  const defs = historySeriesDefs().filter((d) => state.history.series[d.key] !== false);
+  const rows = defs
+    .map(
+      (d) =>
+        `<div class="ct-row"><span>${d.key === 'total' ? '总计' : esc(d.label)}</span><b>${fmtBytes(d.get(point))}</b></div>`
+    )
+    .join('');
+  tip.innerHTML = `
+    <div class="ct-time">${fmtDateTime(point.t)}</div>
+    ${rows}
+    <div class="ct-row" style="color:var(--muted)"><span>文件数</span><b>${fmtNum(point.files)}</b></div>
+  `;
+  tip.classList.remove('hidden');
+  const wrapRect = wrap.getBoundingClientRect();
+  const x = e.clientX - wrapRect.left;
+  const y = e.clientY - wrapRect.top;
+  const tw = tip.offsetWidth;
+  const th = tip.offsetHeight;
+  let left = x + 14;
+  let top = y + 14;
+  if (left + tw > wrap.clientWidth - 6) left = x - tw - 14;
+  if (top + th > wrap.clientHeight - 6) top = y - th - 14;
+  tip.style.left = Math.max(4, left) + 'px';
+  tip.style.top = Math.max(4, top) + 'px';
+}
+
+function hideHistTip() {
+  $('#histTip').classList.add('hidden');
+}
+
+function onHistoryEvent(point) {
+  if (state.modalKind !== 'history') return;
+  const pts = state.history.points;
+  if (!pts.length || point.t > pts[pts.length - 1].t) pts.push(point);
+  const cutoff = Date.now() - state.history.range * 3600 * 1000;
+  while (pts.length && pts[0].t < cutoff) pts.shift();
+  state.history.hoverIndex = -1;
+  hideHistTip();
+  renderHistorySummary();
+  updateHistoryNote();
+  drawHistoryChart();
+}
+
+/* ------------------------------ 设置 / 开机自启 ------------------------------ */
+
+async function openSettings() {
+  let info = { enabled: false, supported: false, command: '', key: 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\FileScope' };
+  try {
+    const res = await fetch('/api/autostart', { cache: 'no-store' });
+    info = await res.json();
+  } catch {}
+  state.autostart = info;
+  let mem = null;
+  try {
+    const res = await fetch('/api/memory', { cache: 'no-store' });
+    mem = await res.json();
+  } catch {}
+  const s = state.status || {};
+  const body = `
+    <div class="setting-row">
+      <div>
+        <h3>开机自启</h3>
+        <p>登录 Windows 后自动在系统托盘运行 FileScope，并在后台更新索引；不会弹出窗口。</p>
+        ${info.supported ? '' : '<p style="color:var(--amber)">当前是源码运行模式，一键自启仅在打包后的 FileScope.exe 中可用。</p>'}
+        <div class="setting-meta" id="autostartCommand">${esc(info.command || '未注册启动项')}</div>
+      </div>
+      <button class="switch ${info.enabled ? 'on' : ''}" id="autostartSwitch" role="switch"
+        aria-checked="${info.enabled ? 'true' : 'false'}" ${info.supported ? '' : 'disabled'}><i></i></button>
+    </div>
+    <div class="setting-row">
+      <div>
+        <h3>内存占用</h3>
+        <p>目录索引常驻内存；列表缓存、变化记录、历史采样都有固定上限，空闲时不会随运行时间持续增长。关闭窗口到托盘后，内嵌界面仍会占用一部分内存。</p>
+        <div class="setting-meta">${
+          mem
+            ? `RSS ${fmtBytes(mem.rss)} · Heap ${fmtBytes(mem.heapUsed)} / ${fmtBytes(mem.heapTotal)} · 目录节点 ${fmtNum(mem.nodes)} · 历史点 ${fmtNum(mem.historyPoints)} · 列表缓存 ${fmtNum(mem.listingCache)}`
+            : '读取失败'
+        }</div>
+      </div>
+    </div>
+    <div class="setting-row">
+      <div>
+        <h3>数据与版本</h3>
+        <p>历史趋势数据保存在本机，每分钟一个采样点，保留 7 天。文件路径、大小等索引数据只存在内存中。</p>
+        <div class="setting-meta">版本 ${esc(s.version || '—')} · 数据目录 ${esc(s.dataDir || '—')}</div>
+        <div class="setting-meta">启动项 ${esc(info.key || '')}</div>
+      </div>
+    </div>
+    <div class="setting-row">
+      <div>
+        <h3>隐私</h3>
+        <p>FileScope 只在本机运行，只监听 127.0.0.1；不会上传任何文件名或大小信息。</p>
+      </div>
+    </div>
+  `;
+  openModal('设置', 'FileScope · 本机运行，不联网', body, 'settings');
+}
+
+async function toggleAutostart() {
+  const info = state.autostart;
+  if (!info || !info.supported) return;
+  const sw = $('#autostartSwitch');
+  if (!sw || sw.disabled) return;
+  const next = !info.enabled;
+  sw.disabled = true;
+  try {
+    const res = await fetch('/api/autostart', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: next }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || '操作失败');
+    state.autostart = data;
+    sw.classList.toggle('on', !!data.enabled);
+    sw.setAttribute('aria-checked', data.enabled ? 'true' : 'false');
+    const cmd = $('#autostartCommand');
+    if (cmd) cmd.textContent = data.command || '未注册启动项';
+    toast(data.enabled ? '已开启开机自启' : '已关闭开机自启');
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    sw.disabled = false;
+  }
+}
+
+function openPath(path) {
+  if (!path) return;
+  fetch('/api/open?path=' + encodeURIComponent(path))
+    .then(async (r) => {
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(data.error || '打开失败');
+    })
+    .catch((err) => toast('无法打开：' + err.message));
+}
+
+function openFileDetail(item) {
+  const color = driveColor(item.drive);
+  const exact = fmtNum(item.size);
+  const dirPath = item.path.replace(/\\[^\\]+$/, '') || item.drive + '\\';
+  openModal(item.name, '文件详情', `
+    <div class="detail-grid">
+      <div class="detail-size" style="grid-column:1/-1">${fmtBytes(item.size)}<div class="detail-exact">${exact} 字节</div></div>
+      <dt>所在磁盘</dt>
+      <dd><span class="drive-badge" style="color:${color};background:${hexA(color, 0.12)};border-color:${hexA(color, 0.26)}"><i class="drive-dot" style="background:${color}"></i>${esc(item.drive || '—')}</span></dd>
+      <dt>完整路径</dt>
+      <dd style="font-size:11.5px;color:#b9c9e6">${esc(item.path)}</dd>
+      <dt>修改时间</dt>
+      <dd>${item.mtime ? fmtDateTime(item.mtime) : '—'}</dd>
+      <dt>类型</dt>
+      <dd>${item.isDir ? '文件夹' : '文件'}</dd>
+    </div>
+    <div class="detail-actions">
+      ${item.isDir ? '' : `<button class="btn" data-action="open" data-path="${esc(item.path)}">打开文件</button>`}
+      <button class="btn" data-action="reveal" data-path="${esc(item.path)}">在资源管理器中显示</button>
+      <button class="btn ghost" data-action="opendir" data-path="${esc(dirPath)}">打开所在文件夹</button>
+    </div>
+  `);
+}
+
+async function openTopFiles() {
+  try {
+    const res = await fetch('/api/top?limit=300');
+    const data = await res.json();
+    const files = data.files || [];
+    const rows = files.map((f, i) => {
+      const color = driveColor(f.drive);
+      return `
+        <tr data-path="${esc(f.path)}" data-name="${esc(f.name)}" data-size="${f.size}" data-drive="${esc(f.drive)}" data-mtime="${f.mtime || 0}">
+          <td class="top-rank">${i + 1}</td>
+          <td><div class="top-name">${esc(f.name)}</div><div class="top-path">${esc(f.path)}</div></td>
+          <td class="top-size">${fmtBytes(f.size)}<div class="size-exact">${fmtNum(f.size)} 字节</div></td>
+          <td><span class="drive-badge" style="color:${color};background:${hexA(color, 0.12)};border-color:${hexA(color, 0.26)}"><i class="drive-dot" style="background:${color}"></i>${esc(f.drive)}</span></td>
+          <td class="td-time">${fmtDateTime(f.mtime)}</td>
+        </tr>`;
+    }).join('');
+
+    openModal(
+      '全盘最大文件',
+      `${files.length} 个文件 · 按大小排序 · 点击查看详情`,
+      `<table class="top-table">
+        <thead><tr><th>#</th><th>文件</th><th>大小</th><th>磁盘</th><th>修改时间</th></tr></thead>
+        <tbody id="topBody">${rows}</tbody>
+      </table>`
+    );
+
+    const topBody = $('#topBody');
+    topBody.addEventListener('click', (e) => {
+      const tr = e.target.closest('tr');
+      if (!tr) return;
+      openFileDetail({
+        name: tr.dataset.name,
+        path: tr.dataset.path,
+        size: Number(tr.dataset.size),
+        drive: tr.dataset.drive,
+        mtime: Number(tr.dataset.mtime) || 0,
+      });
+    });
+  } catch {
+    toast('加载最大文件失败');
+  }
+}
+
+/* ------------------------------ 系统监控面板 ------------------------------ */
+
+let hintTarget = null;
+
+function setupHints() {
+  const tip = $('#hintTip');
+  if (!tip) return;
+  const hide = () => {
+    hintTarget = null;
+    tip.classList.add('hidden');
+  };
+  const place = (x, y) => {
+    tip.classList.remove('hidden');
+    const tw = tip.offsetWidth;
+    const th = tip.offsetHeight;
+    let left = x + 16;
+    let top = y + 18;
+    if (left + tw > window.innerWidth - 10) left = x - tw - 16;
+    if (top + th > window.innerHeight - 10) top = y - th - 14;
+    tip.style.left = Math.max(8, left) + 'px';
+    tip.style.top = Math.max(8, top) + 'px';
+  };
+  document.addEventListener('mouseover', (e) => {
+    const el = e.target.closest('[data-tip]');
+    if (!el) return;
+    const text = el.getAttribute('data-tip');
+    if (!text) return;
+    hintTarget = el;
+    tip.textContent = text;
+    place(e.clientX, e.clientY);
+  });
+  document.addEventListener('mousemove', (e) => {
+    if (!hintTarget) return;
+    if (!hintTarget.isConnected) return hide();
+    place(e.clientX, e.clientY);
+  });
+  document.addEventListener('mouseout', (e) => {
+    if (!hintTarget) return;
+    const el = e.target.closest('[data-tip]');
+    if (!el || el !== hintTarget) return;
+    if (e.relatedTarget && el.contains(e.relatedTarget)) return;
+    hide();
+  });
+  document.addEventListener('scroll', hide, true);
+  window.addEventListener('blur', hide);
+}
+
+function bindTelemetry() {
+  const procCard = $('#procCard');
+  const memAlert = $('#memAlert');
+  const jump = () => {
+    const panel = $('#processPanel');
+    if (panel) {
+      panel.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      panel.classList.add('proc-flash');
+      setTimeout(() => panel.classList.remove('proc-flash'), 900);
+    }
+  };
+  if (procCard) procCard.addEventListener('click', jump);
+  if (memAlert) memAlert.addEventListener('click', jump);
+}
+
+function fmtSpeed(bps) {
+  const n = Number(bps) || 0;
+  if (n < 1024) return Math.round(n) + ' B/s';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(n < 10 * 1024 ? 1 : 0) + ' KB/s';
+  return (n / 1024 / 1024).toFixed(n < 10 * 1024 * 1024 ? 2 : 1) + ' MB/s';
+}
+
+function renderNetwork(net) {
+  if (!net) return;
+  state.network = net;
+  const down = $('#netDown');
+  const up = $('#netUp');
+  const note = $('#netNote');
+  if (down) {
+    down.textContent = fmtSpeed(net.down);
+    down.dataset.tip =
+      `下载速度：电脑刚刚从网络接收数据的速度，当前 ${fmtSpeed(net.down)}。\n` +
+      `1 MB 等于 1024 KB，1 KB 等于 1024 B。`;
+  }
+  if (up) {
+    up.textContent = fmtSpeed(net.up);
+    up.dataset.tip =
+      `上传速度：电脑刚刚向网络发送数据的速度，当前 ${fmtSpeed(net.up)}。\n` +
+      `1 MB 等于 1024 KB，1 KB 等于 1024 B。`;
+  }
+  if (note) {
+    note.textContent = net.error ? '不可用' : '实时';
+    note.title = net.error || `累计 ↓ ${fmtBytes(net.totalDown)} · ↑ ${fmtBytes(net.totalUp)}`;
+  }
+  state.netHistory = Array.isArray(net.history) ? net.history : [];
+  drawNetSpark(state.netHistory);
+}
+
+function drawNetSpark(history) {
+  const cv = $('#netSpark');
+  if (!cv) return;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = cv.clientWidth || 280;
+  const h = 30;
+  if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
+    cv.width = Math.round(w * dpr);
+    cv.height = Math.round(h * dpr);
+  }
+  const ctx = cv.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  ctx.strokeStyle = 'rgba(95,243,255,0.07)';
+  ctx.lineWidth = 1;
+  for (let i = 1; i < 4; i += 1) {
+    const y = (h / 4) * i + 0.5;
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.lineTo(w, y);
+    ctx.stroke();
+  }
+
+  const pts = (history || []).slice(-60);
+  if (pts.length < 2) return;
+  let max = 1024;
+  for (const p of pts) max = Math.max(max, p.down || 0, p.up || 0);
+  const x = (i) => (i / (pts.length - 1)) * w;
+  const y = (v) => h - 3 - (Math.min(v, max) / max) * (h - 6);
+
+  ctx.beginPath();
+  pts.forEach((p, i) => {
+    const px = x(i);
+    const py = y(p.down || 0);
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  });
+  ctx.strokeStyle = 'rgba(95,243,255,0.95)';
+  ctx.lineWidth = 1.4;
+  ctx.stroke();
+
+  ctx.lineTo(w, h);
+  ctx.lineTo(0, h);
+  ctx.closePath();
+  const grad = ctx.createLinearGradient(0, 0, 0, h);
+  grad.addColorStop(0, 'rgba(95,243,255,0.18)');
+  grad.addColorStop(1, 'rgba(95,243,255,0)');
+  ctx.fillStyle = grad;
+  ctx.fill();
+
+  ctx.beginPath();
+  pts.forEach((p, i) => {
+    const px = x(i);
+    const py = y(p.up || 0);
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  });
+  ctx.strokeStyle = 'rgba(235,252,255,0.45)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+}
+
+async function refreshMemory() {
+  try {
+    const res = await fetch('/api/memory', { cache: 'no-store' });
+    if (!res.ok) return;
+    const mem = await res.json();
+    state.memory = mem;
+    renderMemory(mem);
+  } catch {}
+}
+
+function renderMemory(mem) {
+  if (!mem) return;
+  const jsHeap = performance.memory && performance.memory.usedJSHeapSize ? performance.memory.usedJSHeapSize : 0;
+  const group = Number(mem.appProcesses) || 0;
+  const appTotal = Math.max(group, (mem.rss || 0) + jsHeap);
+  const sys = mem.system || { total: 0, used: 0, free: 0 };
+  const total = sys.total || 1;
+  const used = sys.used || 0;
+  const pct = total ? (used / total) * 100 : 0;
+
+  const appEl = $('#appMem');
+  if (appEl) {
+    appEl.textContent = fmtBytes(appTotal);
+    appEl.dataset.tip =
+      `软件内存：FileScope 现在一共用了多少内存，包含后台和界面。\n` +
+      `当前一共 ${fmtBytes(appTotal)}；后台大约 ${fmtBytes(mem.rss)}，界面大约 ${fmtBytes(jsHeap)}。\n` +
+      `1 GB 等于 1024 MB。`;
+  }
+  const appSub = $('#appMemSub');
+  if (appSub) appSub.textContent = group
+    ? `总共 ${fmtBytes(group)} · 后台 ${fmtBytes(mem.rss)}`
+    : `后台 ${fmtBytes(mem.rss)} · 界面 ${fmtBytes(jsHeap)}`;
+  const appBar = $('#appMemBar');
+  if (appBar) appBar.style.width = Math.min(100, (appTotal / total) * 100) + '%';
+
+  const sysEl = $('#sysMem');
+  if (sysEl) {
+    sysEl.textContent = fmtBytes(used);
+    sysEl.dataset.tip =
+      `系统内存：电脑现在用了多少内存，总共多少，还剩多少。\n` +
+      `当前已用 ${fmtBytes(used)}，总共 ${fmtBytes(total)}，还可以用 ${fmtBytes(sys.free)}。`;
+  }
+  const sysSub = $('#sysMemSub');
+  if (sysSub) sysSub.textContent = `${fmtBytes(used)} / ${fmtBytes(total)} · 可用 ${fmtBytes(sys.free)}`;
+  const sysBar = $('#sysMemBar');
+  if (sysBar) sysBar.style.width = Math.min(100, pct) + '%';
+  const ramPct = $('#ramPct');
+  if (ramPct) {
+    ramPct.textContent = pct.toFixed(1) + '%';
+    ramPct.dataset.tip = `电脑内存已经用了 ${pct.toFixed(1)}%。`;
+  }
+  renderMini();
+}
+
+function renderProcesses(p) {
+  if (!p) return;
+  state.processes = p;
+  if (p.at && p.at === state.lastProcAt) return;
+  if (p.at) state.lastProcAt = p.at;
+  if (hintTarget && hintTarget.closest && hintTarget.closest('#procList')) return;
+  const list = Array.isArray(p.list) ? p.list : [];
+  const threshold = Number(p.threshold) || 0;
+  const total = Number(p.total) || list.length;
+  const top = list[0] || null;
+  const alert = p.alert || null;
+
+  const countEl = $('#procCount');
+  if (countEl) {
+    countEl.textContent = total ? `${total} 个` : '—';
+    countEl.dataset.tip = `现在检测到 ${total} 个正在运行的程序。`;
+  }
+  const topEl = $('#procTop');
+  if (topEl) {
+    topEl.textContent = top ? top.name : '—';
+    topEl.dataset.tip = top
+      ? `${top.name} 是现在占用内存最多的程序，大约 ${fmtBytes(top.ws)}。\n点击这里可以查看完整的程序列表。`
+      : '暂时没有程序数据。';
+  }
+  const topSub = $('#procTopSub');
+  if (topSub) {
+    topSub.textContent = top ? `${fmtBytes(top.ws)} · 处理器 ${Number(top.cpu || 0).toFixed(1)}%` : '最高内存程序';
+    topSub.dataset.tip = top ? '这是它现在占用的内存，以及最近使用处理器的情况。数字超过 100% 说明它同时用了不止一个核心。' : '';
+  }
+  const mini = $('#procAlertMini');
+  if (mini) {
+    mini.textContent = alert ? `⚠ ${alert.name} 超过提醒线` : '当前占用最高';
+    mini.dataset.tip = threshold
+      ? `提醒线是 ${fmtBytes(threshold)}。哪个程序超过它，就会变成红色提醒。`
+      : '正在读取内存提醒线。';
+  }
+  const procCard = $('#procCard');
+  if (procCard) {
+    procCard.classList.toggle('alert-card', !!alert);
+    procCard.dataset.tip = threshold
+      ? `这里显示现在占用内存最多的程序。\n当某个程序超过 ${fmtBytes(threshold)} 时，会整行变红提醒。`
+      : '这里显示现在占用内存最多的程序。';
+  }
+
+  const note = $('#procPanelNote');
+  if (note) note.textContent = threshold ? `按内存排序 · 2 秒刷新 · 提醒线 ${fmtBytes(threshold)}` : '按内存排序 · 2 秒刷新';
+  const foot = $('#procFoot');
+  if (foot) foot.textContent = threshold
+    ? `哪个程序的内存超过 ${fmtBytes(threshold)}，就会整行变红提醒；网络这一列是连接数量，不是网速。`
+    : '哪个程序的内存超过提醒线，就会整行变红。';
+
+  const rows = list.slice(0, 12).map((proc) => {
+    const isAlert = threshold && proc.ws >= threshold;
+    const isLeader = top && proc.pid === top.pid;
+    const width = threshold ? Math.min(100, (proc.ws / threshold) * 100) : 0;
+    const name = String(proc.name || '?');
+    const memTip =
+      `内存：${name} 现在用了 ${fmtBytes(proc.ws)} 内存。\n` +
+      `这是它现在实际占着的内存，不是硬盘空间。`;
+    const cpuTip = `处理器：这个程序最近有多忙，当前 ${Number(proc.cpu || 0).toFixed(1)}%。数字越大，说明它越占处理器；超过 100% 表示同时用了多个核心。`;
+    const netTip =
+      `网络连接：这个程序现在连接了几个网络地址，当前 ${Number(proc.conn || 0)} 个。\n` +
+      `这里只显示连接数量，不显示网速。`;
+    return (
+      `<div class="proc-row${isLeader ? ' leader' : ''}${isAlert ? ' alert' : ''}">` +
+      `<div class="proc-name" data-tip="软件：${esc(name)}，编号 ${proc.pid}。${isLeader ? '\n它是现在占用内存最多的程序。' : ''}">` +
+      `<b title="${esc(name)}">${esc(name)}</b>${isLeader ? '<span class="leader-tag">最高</span>' : ''}<small>编号 ${proc.pid}</small></div>` +
+      `<div class="proc-mem" data-tip="${esc(memTip)}"><span>${fmtBytes(proc.ws)}</span><i style="width:${width}%"></i></div>` +
+      `<div class="proc-cpu" data-tip="${esc(cpuTip)}">${Number(proc.cpu || 0).toFixed(1)}%</div>` +
+      `<div class="proc-net" data-tip="${esc(netTip)}">${Number(proc.conn || 0)}</div>` +
+      `</div>`
+    );
+  }).join('');
+  const box = $('#procList');
+  if (box) box.innerHTML = rows || '<div class="proc-empty">暂无进程数据</div>';
+
+  const alertBox = $('#memAlert');
+  const alertText = $('#memAlertText');
+  const alertPid = alert ? alert.pid : null;
+  if (alertPid && alertPid !== state.lastAlertPid) {
+    SoundFX.alert();
+    state.lastAlertPid = alertPid;
+  } else if (!alertPid) {
+    state.lastAlertPid = null;
+  }
+  if (alert && alertBox && alertText) {
+    alertText.textContent = `${alert.name} 现在用了 ${fmtBytes(alert.ws)} 内存，超过提醒线 ${fmtBytes(threshold)}`;
+    alertBox.classList.remove('hidden');
+  } else if (alertBox) {
+    alertBox.classList.add('hidden');
+  }
+}
+
+
+
+const SoundFX = {
+  ctx: null,
+  master: null,
+  enabled: localStorage.getItem('fs_sound') !== 'off',
+  lastHover: 0,
+  lastHoverEl: null,
+
+  init() {
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return;
+      this.ctx = new Ctx();
+      this.master = this.ctx.createGain();
+      this.master.gain.value = 0.55;
+      this.master.connect(this.ctx.destination);
+    } catch {}
+    this.bind();
+    this.updateButton();
+    document.addEventListener('pointerdown', () => this.resume(), { once: true });
+  },
+
+  resume() {
+    if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
+  },
+
+  updateButton() {
+    const btn = $('#soundToggle');
+    if (!btn) return;
+    btn.classList.toggle('muted', !this.enabled);
+    btn.title = this.enabled ? '音效：开（点击关闭）' : '音效：关（点击开启）';
+    const wave = $('#soundWave');
+    if (wave) wave.style.opacity = this.enabled ? '1' : '0.15';
+  },
+
+  toggle() {
+    this.enabled = !this.enabled;
+    localStorage.setItem('fs_sound', this.enabled ? 'on' : 'off');
+    this.updateButton();
+    if (this.enabled) {
+      this.resume();
+      this.click();
+    }
+  },
+
+  tone(freq, to, dur, type, gain, delay) {
+    if (!this.enabled || !this.ctx) return;
+    const t = this.ctx.currentTime + (delay || 0);
+    const o = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    o.type = type || 'sine';
+    o.frequency.setValueAtTime(Math.max(20, freq), t);
+    if (to) o.frequency.exponentialRampToValueAtTime(Math.max(20, to), t + dur);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(gain, t + 0.006);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g);
+    g.connect(this.master);
+    o.start(t);
+    o.stop(t + dur + 0.03);
+  },
+
+  noise(dur, gain, delay) {
+    if (!this.enabled || !this.ctx) return;
+    const t = this.ctx.currentTime + (delay || 0);
+    const len = Math.floor(this.ctx.sampleRate * dur);
+    const buffer = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < len; i += 1) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    const src = this.ctx.createBufferSource();
+    src.buffer = buffer;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.value = 900;
+    filter.Q.value = 0.8;
+    const g = this.ctx.createGain();
+    g.gain.value = gain;
+    src.connect(filter);
+    filter.connect(g);
+    g.connect(this.master);
+    src.start(t);
+  },
+
+  boot() {
+    if (!this.enabled) return;
+    this.resume();
+    this.tone(46, 42, 1.9, 'sine', 0.032, 0.02);
+    this.tone(170, 760, 1.15, 'sawtooth', 0.010, 0.10);
+    this.noise(0.22, 0.012, 0.55);
+    this.tone(1180, 320, 0.07, 'triangle', 0.012, 1.15);
+    this.tone(860, 210, 0.09, 'triangle', 0.010, 1.85);
+    this.tone(1320, 520, 0.05, 'sine', 0.008, 2.4);
+  },
+
+  click() {
+    this.tone(760, 340, 0.055, 'triangle', 0.013, 0);
+  },
+
+  alert() {
+    if (!this.enabled) return;
+    this.resume();
+    this.tone(240, 176, 0.18, 'sawtooth', 0.018, 0);
+    this.tone(170, 120, 0.26, 'triangle', 0.014, 0.21);
+  },
+
+  hover() {
+    const now = performance.now();
+    if (now - this.lastHover < 70) return;
+    this.lastHover = now;
+    this.tone(1550, 1180, 0.025, 'sine', 0.0045, 0);
+  },
+
+  bind() {
+    const btn = $('#soundToggle');
+    if (btn) {
+      btn.addEventListener('click', () => this.toggle());
+    }
+    document.addEventListener('pointerdown', (e) => {
+      if (e.target.closest('.btn,.icon-btn,.drive-card,.file-table tbody tr,.view-toggle button,.three-actions button,.breadcrumb button,.sr-item,.sound-btn')) {
+        this.resume();
+        this.click();
+      }
+    }, true);
+    document.addEventListener('mouseover', (e) => {
+      const el = e.target.closest('.btn,.icon-btn,.drive-card,.view-toggle button,.three-actions button');
+      if (!el || el === this.lastHoverEl) return;
+      this.lastHoverEl = el;
+      this.hover();
+    }, true);
+  },
+};
+
+function runBoot() {
+  const el = $('#bootScreen');
+  if (!el) return;
+  if (new URLSearchParams(location.search).get('boot') === '0') {
+    el.remove();
+    return;
+  }
+  SoundFX.boot();
+  const stopParticles = startBootParticles();
+  const log = $('#bootLog');
+  const lines = [
+    '[00.01] 正在读取磁盘',
+    '[00.04] 正在整理文件',
+    '[00.08] 实时监控已开启',
+    '[00.12] 界面准备完成',
+    '[00.16] 可以使用了',
+  ];
+  let i = 0;
+  const timer = setInterval(() => {
+    if (i < lines.length && log) log.textContent = lines[i++];
+  }, 260);
+  const done = () => {
+    clearInterval(timer);
+    if (stopParticles) stopParticles();
+    el.classList.add('done');
+    setTimeout(() => el.remove(), 600);
+  };
+  el.addEventListener('click', done, { once: true });
+  setTimeout(done, 1600);
+}
+
+/* ------------------------------ 3D 视图 ------------------------------ */
+
+const three = {
+  ready: false,
+  visible: false,
+  renderer: null,
+  scene: null,
+  camera: null,
+  root: null,
+  host: null,
+  raycaster: null,
+  pointer: null,
+  meshes: [],
+  labels: [],
+  hover: null,
+  theta: 0.72,
+  phi: 1.02,
+  radius: 18,
+  auto: true,
+  dragging: false,
+  moved: false,
+  lastX: 0,
+  lastY: 0,
+  raf: 0,
+  sig: '',
+  timer: 0,
+  lastBuild: 0,
+  lastPath: null,
+};
+
+function setup3D() {
+  const wrap = $('#threeWrap');
+  if (!wrap) return;
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(() => resize3D()).observe(wrap);
+  }
+  window.addEventListener('resize', resize3D);
+}
+
+function ensure3D() {
+  if (three.ready) return true;
+  if (!window.THREE) {
+    toast('3D 引擎未加载');
+    return false;
+  }
+  const host = $('#threeCanvas');
+  if (!host) return false;
+  try {
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(host.clientWidth || 900, host.clientHeight || 400, false);
+    renderer.setClearColor(0x020304, 0);
+    if (THREE.sRGBEncoding) renderer.outputEncoding = THREE.sRGBEncoding;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.05;
+    host.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    scene.fog = new THREE.FogExp2(0x020304, 0.022);
+
+    const camera = new THREE.PerspectiveCamera(45, (host.clientWidth || 900) / (host.clientHeight || 400), 0.1, 120);
+
+    const root = new THREE.Group();
+    scene.add(root);
+
+    const grid = new THREE.GridHelper(18, 36, 0x1b4048, 0x0a161a);
+    grid.position.y = 0.001;
+    grid.material.transparent = true;
+    grid.material.opacity = 0.42;
+    scene.add(grid);
+
+    const plane = new THREE.Mesh(
+      new THREE.PlaneGeometry(18, 18),
+      new THREE.MeshBasicMaterial({ color: 0x030506, transparent: true, opacity: 0.55 })
+    );
+    plane.rotation.x = -Math.PI / 2;
+    plane.position.y = -0.005;
+    scene.add(plane);
+
+    const starsGeo = new THREE.BufferGeometry();
+    const count = 240;
+    const positions = new Float32Array(count * 3);
+    for (let i = 0; i < count; i += 1) {
+      const r = 12 + Math.random() * 18;
+      const a = Math.random() * Math.PI * 2;
+      positions[i * 3] = Math.cos(a) * r;
+      positions[i * 3 + 1] = 2 + Math.random() * 12;
+      positions[i * 3 + 2] = Math.sin(a) * r;
+    }
+    starsGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    const stars = new THREE.Points(
+      starsGeo,
+      new THREE.PointsMaterial({ color: 0xbfefff, size: 0.035, transparent: true, opacity: 0.55, depthWrite: false })
+    );
+    scene.add(stars);
+
+    scene.add(new THREE.AmbientLight(0x9fcbd4, 0.58));
+    const key = new THREE.DirectionalLight(0xffffff, 1.0);
+    key.position.set(6, 12, 8);
+    scene.add(key);
+    const rim = new THREE.DirectionalLight(0x5ff3ff, 0.7);
+    rim.position.set(-9, 5, -7);
+    scene.add(rim);
+    const point = new THREE.PointLight(0x5ff3ff, 12, 30);
+    point.position.set(-6, 5, 6);
+    scene.add(point);
+
+    three.renderer = renderer;
+    three.scene = scene;
+    three.camera = camera;
+    three.root = root;
+    three.host = host;
+    three.raycaster = new THREE.Raycaster();
+    three.pointer = new THREE.Vector2();
+    three.ready = true;
+
+    bind3DEvents(renderer.domElement);
+    resize3D();
+    return true;
+  } catch (err) {
+    toast('3D 初始化失败：' + err.message);
+    return false;
+  }
+}
+
+function resize3D() {
+  if (!three.ready) return;
+  const host = three.host;
+  if (!host) return;
+  const w = host.clientWidth || 900;
+  const h = host.clientHeight || 400;
+  three.renderer.setSize(w, h, false);
+  three.camera.aspect = w / h;
+  three.camera.updateProjectionMatrix();
+}
+
+function dispose3DRoot() {
+  if (!three.root) return;
+  while (three.root.children.length) {
+    const obj = three.root.children.pop();
+    if (obj.geometry) obj.geometry.dispose();
+    if (obj.material) {
+      if (obj.material.map) obj.material.map.dispose();
+      obj.material.dispose();
+    }
+  }
+  const labelsBox = $('#threeLabels');
+  if (labelsBox) labelsBox.innerHTML = '';
+  three.meshes = [];
+  three.labels = [];
+  three.hover = null;
+}
+
+function build3D(force) {
+  if (!three.ready || !state.view3d) return;
+  const items = chart.items || [];
+  const sig = state.path + '|' + items.map((i) => `${i.path || i.name}:${i.value || i.size}`).join('|');
+  if (!force && sig === three.sig) return;
+
+  const now = Date.now();
+  const wait = 1400 - (now - three.lastBuild);
+  if (!force && wait > 0) {
+    clearTimeout(three.timer);
+    three.timer = setTimeout(() => build3D(false), wait);
+    return;
+  }
+
+  three.sig = sig;
+  three.lastBuild = now;
+  dispose3DRoot();
+
+  if (!items.length) return;
+
+  const rects = layoutTreemap(items, 0, 0, 10, 10);
+  const max = Math.max(...items.map((i) => i.value || i.size || 0), 1);
+  const labels = [];
+
+  for (const r of rects) {
+    const item = r.item;
+    if (!item || item.isOther) continue;
+    const w = Math.max(0.055, r.w * 0.94);
+    const d = Math.max(0.055, r.h * 0.94);
+    const ratio = Math.max(0.001, (item.value || item.size || 0) / max);
+    const h = 0.10 + Math.pow(ratio, 0.55) * 4.2;
+    const color = driveColor(item.drive || '?');
+    const base = new THREE.Color(0x070b0e).lerp(new THREE.Color(color), 0.13);
+    const emissive = new THREE.Color(color).multiplyScalar(0.14);
+    const geo = new THREE.BoxGeometry(w, h, d);
+    const mat = new THREE.MeshStandardMaterial({
+      color: base,
+      emissive,
+      emissiveIntensity: 1.0,
+      metalness: 0.58,
+      roughness: 0.34,
+    });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.position.set(r.x + r.w / 2 - 5, h / 2, r.y + r.h / 2 - 5);
+    mesh.userData = {
+      item,
+      baseColor: base.clone(),
+      baseEmissive: emissive.clone(),
+      baseIntensity: 1.0,
+      edge: null,
+    };
+
+    const edgeGeo = new THREE.EdgesGeometry(geo);
+    const edgeMat = new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.42 });
+    const edge = new THREE.LineSegments(edgeGeo, edgeMat);
+    edge.position.copy(mesh.position);
+    mesh.userData.edge = edge;
+
+    three.root.add(mesh);
+    three.root.add(edge);
+    three.meshes.push(mesh);
+    labels.push({ item, x: mesh.position.x, y: h + 0.30, z: mesh.position.z, value: item.value || item.size });
+  }
+
+  labels.sort((a, b) => b.value - a.value);
+  const labelLimit = state.listing && state.listing.overview ? 8 : 8;
+  for (const l of labels.slice(0, labelLimit)) make3DLabel(l);
+
+  three.hover = null;
+  update3DLabels();
+}
+
+function make3DLabel(info) {
+  const item = info.item;
+  const box = $('#threeLabels');
+  if (!box) return;
+  const el = document.createElement('div');
+  el.className = 'three-label';
+  const color = driveColor(item.drive || '?');
+  el.style.borderColor = hexA(color, 0.32);
+  let name = item.name || '';
+  if (name.length > 24) name = name.slice(0, 22) + '…';
+  const meta = item.isDrive ? '磁盘' : item.drive || '';
+  el.innerHTML = `<b>${esc(name)}</b><span style="color:${color}">${fmtBytes(item.size)}${meta ? ' · ' + esc(meta) : ''}</span>`;
+  box.appendChild(el);
+  three.labels.push({
+    el,
+    anchor: new THREE.Vector3(info.x, info.y + 0.28, info.z),
+    value: info.value || item.size || 0,
+  });
+}
+
+function update3DLabels() {
+  if (!three.ready || !three.visible) return;
+  const host = three.host;
+  if (!host) return;
+  const W = host.clientWidth;
+  const H = host.clientHeight;
+  if (!W || !H) return;
+  const placed = [];
+  const sorted = three.labels.slice().sort((a, b) => b.value - a.value);
+  const padding = 4;
+
+  for (const label of sorted) {
+    const el = label.el;
+    el.style.visibility = 'hidden';
+    const v = label.anchor.clone().project(three.camera);
+    if (v.z > 1 || v.z < -1) continue;
+    const ax = (v.x * 0.5 + 0.5) * W;
+    const ay = (-v.y * 0.5 + 0.5) * H;
+    if (ax < -40 || ax > W + 40 || ay < -40 || ay > H + 40) continue;
+
+    const w = el.offsetWidth || 90;
+    const h = el.offsetHeight || 22;
+    const candidates = [
+      [ax, ay - 8],
+      [ax, ay + h + 16],
+      [ax + w / 2 + 12, ay + 2],
+      [ax - w / 2 - 12, ay + 2],
+      [ax, ay - h - 14],
+    ];
+
+    let chosen = null;
+    for (const [cx, cy] of candidates) {
+      const rect = { x: cx - w / 2, y: cy - h, w, h };
+      if (rect.x < padding || rect.y < padding || rect.x + w > W - padding || rect.y + h > H - padding) continue;
+      const hit = placed.some(
+        (p) =>
+          rect.x < p.x + p.w + 3 &&
+          rect.x + rect.w + 3 > p.x &&
+          rect.y < p.y + p.h + 2 &&
+          rect.y + rect.h + 2 > p.y
+      );
+      if (hit) continue;
+      chosen = { cx, cy, rect };
+      break;
+    }
+
+    if (!chosen) continue;
+    placed.push(chosen.rect);
+    el.style.left = chosen.cx + 'px';
+    el.style.top = chosen.cy + 'px';
+    el.style.visibility = 'visible';
+  }
+}
+
+function bind3DEvents(canvas) {
+  canvas.addEventListener('pointerdown', (e) => {
+    three.dragging = true;
+    three.moved = false;
+    three.lastX = e.clientX;
+    three.lastY = e.clientY;
+    canvas.classList.add('dragging');
+    if (canvas.setPointerCapture) canvas.setPointerCapture(e.pointerId);
+    hide3DTip();
+    e.preventDefault();
+  });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (!three.ready) return;
+    if (three.dragging) {
+      const dx = e.clientX - three.lastX;
+      const dy = e.clientY - three.lastY;
+      three.lastX = e.clientX;
+      three.lastY = e.clientY;
+      if (Math.abs(dx) + Math.abs(dy) > 1) three.moved = true;
+      three.theta -= dx * 0.006;
+      three.phi = Math.max(0.36, Math.min(1.38, three.phi - dy * 0.006));
+      hide3DTip();
+      return;
+    }
+    const hit = pick3D(e);
+    set3DHover(hit, e);
+  });
+
+  canvas.addEventListener('pointerup', (e) => {
+    three.dragging = false;
+    canvas.classList.remove('dragging');
+    if (canvas.releasePointerCapture) {
+      try { canvas.releasePointerCapture(e.pointerId); } catch {}
+    }
+    setTimeout(() => { three.moved = false; }, 0);
+  });
+
+  canvas.addEventListener('pointerleave', () => {
+    three.dragging = false;
+    canvas.classList.remove('dragging');
+    set3DHover(null);
+    hide3DTip();
+  });
+
+  canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 0.92 : 1.08;
+    three.radius = Math.max(7, Math.min(27, three.radius * factor));
+  }, { passive: false });
+
+  canvas.addEventListener('click', () => {
+    if (three.moved) {
+      three.moved = false;
+      return;
+    }
+    if (!three.hover) return;
+    const item = three.hover.userData.item;
+    if (!item || item.isOther) return;
+    if (item.isDir || item.isDrive) loadDir(item.path);
+    else openFileDetail(item);
+  });
+
+  canvas.addEventListener('dblclick', () => {
+    if (!three.hover) return;
+    const item = three.hover.userData.item;
+    if (item && !item.isDir && !item.isDrive && !item.isOther) {
+      openPath(item.path);
+    }
+  });
+}
+
+function pick3D(e) {
+  if (!three.ready) return null;
+  const rect = three.host.getBoundingClientRect();
+  three.pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+  three.pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+  three.raycaster.setFromCamera(three.pointer, three.camera);
+  const hits = three.raycaster.intersectObjects(three.meshes, false);
+  return hits.length ? hits[0].object : null;
+}
+
+function set3DHover(mesh, e) {
+  if (three.hover === mesh) {
+    if (mesh && e) show3DTip(e, mesh.userData.item);
+    return;
+  }
+  if (three.hover) {
+    const prev = three.hover;
+    prev.material.color.copy(prev.userData.baseColor);
+    prev.material.emissive.copy(prev.userData.baseEmissive);
+    prev.material.emissiveIntensity = prev.userData.baseIntensity;
+    if (prev.userData.edge) prev.userData.edge.material.opacity = 0.42;
+  }
+  three.hover = mesh;
+  if (mesh) {
+    mesh.material.emissive.set('#5ff3ff');
+    mesh.material.emissiveIntensity = 0.9;
+    if (mesh.userData.edge) mesh.userData.edge.material.opacity = 1;
+    if (e) show3DTip(e, mesh.userData.item);
+  } else {
+    hide3DTip();
+  }
+}
+
+function show3DTip(e, item) {
+  const tip = $('#threeTip');
+  if (!tip || !item) return;
+  tip.innerHTML =
+    `<div class="t-name">${esc(item.name)}</div>` +
+    `<div class="t-size">${fmtBytes(item.size)}</div>` +
+    `<div class="t-row">${fmtNum(item.size)} 字节 · ${esc(item.drive || '')}</div>` +
+    `<div class="t-row">${esc(item.path || '')}</div>`;
+  tip.classList.remove('hidden');
+  const wrap = $('#threeWrap').getBoundingClientRect();
+  let x = e.clientX - wrap.left + 16;
+  let y = e.clientY - wrap.top + 16;
+  const tw = tip.offsetWidth;
+  const th = tip.offsetHeight;
+  if (x + tw > wrap.width - 8) x = e.clientX - wrap.left - tw - 16;
+  if (y + th > wrap.height - 8) y = e.clientY - wrap.top - th - 16;
+  tip.style.left = Math.max(6, x) + 'px';
+  tip.style.top = Math.max(6, y) + 'px';
+}
+
+function hide3DTip() {
+  const tip = $('#threeTip');
+  if (tip) tip.classList.add('hidden');
+}
+
+function animate3D() {
+  if (!three.visible || !three.ready) {
+    three.raf = 0;
+    return;
+  }
+  three.raf = requestAnimationFrame(animate3D);
+  if (three.auto && !three.dragging && !three.hover) three.theta += 0.0017;
+  const r = three.radius;
+  const p = three.phi;
+  three.camera.position.set(
+    r * Math.sin(p) * Math.sin(three.theta),
+    r * Math.cos(p) + 1.2,
+    r * Math.sin(p) * Math.cos(three.theta)
+  );
+  three.camera.lookAt(0, 1.0, 0);
+  update3DLabels();
+  three.renderer.render(three.scene, three.camera);
+}
+
+function start3D() {
+  if (three.raf) return;
+  three.visible = true;
+  three.raf = requestAnimationFrame(animate3D);
+}
+
+function stop3D() {
+  three.visible = false;
+  if (three.raf) cancelAnimationFrame(three.raf);
+  three.raf = 0;
+  hide3DTip();
+}
+
+function schedule3D() {
+  if (!state.view3d || !three.ready) return;
+  clearTimeout(three.timer);
+  const wait = Math.max(80, 1400 - (Date.now() - three.lastBuild));
+  three.timer = setTimeout(() => build3D(false), wait);
+}
+
+function setViewMode(mode) {
+  const use3d = mode === '3d';
+  const useNeural = mode === 'neural';
+  if (use3d && !window.THREE) {
+    toast('3D 引擎未加载，已切回 2D');
+    return;
+  }
+  if (use3d && !ensure3D()) {
+    return;
+  }
+  state.view3d = use3d;
+  state.viewNeural = useNeural;
+  localStorage.setItem('fs_view_mode', useNeural ? 'neural' : use3d ? '3d' : '2d');
+  localStorage.setItem('fs_view3d', use3d ? '1' : '0');
+  const card = document.querySelector('.viz-card');
+  if (card) {
+    card.classList.toggle('mode-3d', use3d);
+    card.classList.toggle('mode-neural', useNeural);
+  }
+  $('#canvasWrap').classList.toggle('hidden', use3d || useNeural);
+  $('#threeWrap').classList.toggle('hidden', !use3d);
+  $('#neuralWrap').classList.toggle('hidden', !useNeural);
+  $('#view2d').classList.toggle('active', !use3d && !useNeural);
+  $('#view3d').classList.toggle('active', use3d);
+  $('#viewNeural').classList.toggle('active', useNeural);
+  if (state.listing) updateHeadings();
+
+  if (!use3d) stop3D();
+  if (!useNeural) stopNeural();
+
+  if (use3d) {
+    build3D(true);
+    start3D();
+    resize3D();
+  } else if (useNeural) {
+    buildNeural(true);
+    startNeural();
+    resizeNeural();
+  } else {
+    drawChart();
+  }
+}
+
+function reset3DView() {
+  three.theta = 0.72;
+  three.phi = 1.02;
+  three.radius = 18;
+  three.auto = true;
+  const btn = $('#threeAuto');
+  if (btn) btn.classList.add('active');
+  hide3DTip();
+}
+
+/* ------------------------------ 新图：神经网络视图 ------------------------------ */
+
+const NEURAL_SHAPES = [
+  { key: 'circle', symbol: '●' },
+  { key: 'triangle', symbol: '▲' },
+  { key: 'square', symbol: '■' },
+  { key: 'diamond', symbol: '◆' },
+  { key: 'hexagon', symbol: '⬢' },
+  { key: 'star', symbol: '★' },
+  { key: 'cross', symbol: '✚' },
+  { key: 'ring', symbol: '◯' },
+  { key: 'pentagon', symbol: '⬟' },
+  { key: 'crescent', symbol: '☾' },
+];
+
+const NEURAL_EXT_CATEGORY = {
+  jpg: '图片', jpeg: '图片', png: '图片', gif: '图片', bmp: '图片', webp: '图片', svg: '图片', ico: '图片',
+  mp4: '视频', mkv: '视频', avi: '视频', mov: '视频', wmv: '视频', flv: '视频', webm: '视频',
+  mp3: '音频', wav: '音频', flac: '音频', aac: '音频', ogg: '音频',
+  pdf: '文档', doc: '文档', docx: '文档', xls: '文档', xlsx: '文档', ppt: '文档', pptx: '文档', txt: '文本', md: '文本',
+  zip: '压缩包', rar: '压缩包', '7z': '压缩包', gz: '压缩包', xz: '压缩包', tar: '压缩包',
+  exe: '程序', msi: '程序', com: '程序', bat: '脚本', cmd: '脚本', ps1: '脚本', vbs: '脚本',
+  js: '代码', ts: '代码', py: '代码', c: '代码', cpp: '代码', h: '代码', hpp: '代码', cs: '代码', java: '代码', go: '代码', rs: '代码', json: '代码', html: '代码', css: '代码',
+  dll: '系统', sys: '系统', so: '系统', lib: '系统', bin: '系统', dat: '数据', db: '数据', iso: '镜像', vmdk: '镜像',
+};
+
+function neuralExt(name) {
+  const i = String(name || '').lastIndexOf('.');
+  return i > 0 ? String(name).slice(i + 1).toLowerCase() : '无扩展名';
+}
+
+function neuralCategory(ext) {
+  return NEURAL_EXT_CATEGORY[ext] || '其他';
+}
+
+const neural = {
+  canvas: null,
+  ctx: null,
+  wrap: null,
+  width: 0,
+  height: 0,
+  dpr: 1,
+  nodes: [],
+  stars: [],
+  raf: 0,
+  visible: false,
+  hover: null,
+  parentName: '',
+  lastSig: '',
+  lastPath: null,
+  lastScope: null,
+  timer: 0,
+  lastBuild: 0,
+  lastFrame: 0,
+  time: 0,
+  overviewData: null,
+  starLoading: '',
+  starFetchedAt: 0,
+  yaw: -0.65,
+  pitch: 0.28,
+  zoom: 1,
+  auto: true,
+  dragging: false,
+  moved: false,
+  lastX: 0,
+  lastY: 0,
+  suppressClick: false,
+};
+
+function setupNeural() {
+  neural.wrap = $('#neuralWrap');
+  neural.canvas = $('#neuralCanvas');
+  if (!neural.wrap || !neural.canvas) return;
+  neural.ctx = neural.canvas.getContext('2d');
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(() => resizeNeural()).observe(neural.wrap);
+  }
+  const canvas = neural.canvas;
+
+  const hoverAt = (e) => {
+    const rect = canvas.getBoundingClientRect();
+    const x = (e.clientX - rect.left) * (neural.width / (rect.width || 1));
+    const y = (e.clientY - rect.top) * (neural.height / (rect.height || 1));
+    let best = null;
+    let bestDist = Infinity;
+    for (const node of neural.nodes) {
+      const d = Math.hypot(x - node.cx, y - node.cy);
+      if (d < (node.rScreen || node.r) + 10 && d < bestDist) {
+        best = node;
+        bestDist = d;
+      }
+    }
+    neural.hover = best;
+    if (best) showNeuralTip(best, e.clientX, e.clientY);
+    else hideNeuralTip();
+  };
+
+  canvas.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    neural.dragging = true;
+    neural.moved = false;
+    neural.lastX = e.clientX;
+    neural.lastY = e.clientY;
+    neural.suppressClick = false;
+    canvas.setPointerCapture && canvas.setPointerCapture(e.pointerId);
+    canvas.style.cursor = 'grabbing';
+    hideNeuralTip();
+  });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (neural.dragging) {
+      const dx = e.clientX - neural.lastX;
+      const dy = e.clientY - neural.lastY;
+      if (Math.abs(dx) + Math.abs(dy) > 2) neural.moved = true;
+      neural.lastX = e.clientX;
+      neural.lastY = e.clientY;
+      neural.yaw += dx * 0.007;
+      neural.pitch = Math.max(-1.15, Math.min(1.15, neural.pitch + dy * 0.007));
+      return;
+    }
+    hoverAt(e);
+  });
+
+  const endDrag = () => {
+    if (!neural.dragging) return;
+    neural.dragging = false;
+    neural.suppressClick = neural.moved;
+    canvas.style.cursor = 'crosshair';
+  };
+  canvas.addEventListener('pointerup', endDrag);
+  canvas.addEventListener('pointercancel', endDrag);
+  canvas.addEventListener('mouseleave', () => {
+    if (!neural.dragging) {
+      neural.hover = null;
+      hideNeuralTip();
+    }
+  });
+
+  canvas.addEventListener(
+    'wheel',
+    (e) => {
+      e.preventDefault();
+      neural.zoom = Math.max(0.55, Math.min(2.5, neural.zoom * (e.deltaY < 0 ? 1.12 : 0.89)));
+    },
+    { passive: false }
+  );
+
+  canvas.addEventListener('click', () => {
+    if (neural.suppressClick) {
+      neural.suppressClick = false;
+      return;
+    }
+    if (!neural.hover) return;
+    const item = neural.hover.item;
+    if (!item || item.isOther) return;
+    if (item.isDir || item.isDrive) loadDir(item.path);
+    else openFileDetail(item);
+  });
+  canvas.addEventListener('dblclick', () => {
+    if (!neural.hover) return;
+    const item = neural.hover.item;
+    if (item && !item.isDir && !item.isDrive && !item.isOther) openPath(item.path);
+  });
+
+  const auto = $('#starAuto');
+  if (auto) {
+    auto.addEventListener('click', () => {
+      neural.auto = !neural.auto;
+      auto.classList.toggle('active', neural.auto);
+    });
+  }
+  const reset = $('#starReset');
+  if (reset) reset.addEventListener('click', resetNeuralView);
+  const zoomIn = $('#starZoomIn');
+  if (zoomIn) zoomIn.addEventListener('click', () => { neural.zoom = Math.min(2.5, neural.zoom * 1.18); });
+  const zoomOut = $('#starZoomOut');
+  if (zoomOut) zoomOut.addEventListener('click', () => { neural.zoom = Math.max(0.55, neural.zoom / 1.18); });
+}
+
+function resetNeuralView() {
+  neural.yaw = -0.65;
+  neural.pitch = 0.28;
+  neural.zoom = 1;
+  neural.auto = true;
+  const auto = $('#starAuto');
+  if (auto) auto.classList.add('active');
+}
+
+function resizeNeural() {
+  if (!neural.canvas || !neural.wrap) return;
+  const w = neural.wrap.clientWidth || 900;
+  const h = neural.wrap.clientHeight || 380;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  neural.width = w;
+  neural.height = h;
+  neural.dpr = dpr;
+  neural.canvas.width = Math.round(w * dpr);
+  neural.canvas.height = Math.round(h * dpr);
+  neural.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+
+function scheduleNeural() {
+  if (!state.viewNeural) return;
+  clearTimeout(neural.timer);
+  const wait = Math.max(80, 1100 - (Date.now() - neural.lastBuild));
+  neural.timer = setTimeout(() => buildNeural(false), wait);
+}
+
+function ensureStarOverview(scope) {
+  if (neural.starLoading === scope) return;
+  if (neural.overviewData && neural.overviewData.scope === scope && Date.now() - neural.overviewData.fetchedAt < 12000) return;
+  neural.starLoading = scope;
+  fetch(`/api/star?scope=${encodeURIComponent(scope)}&limit=1800`, { cache: 'no-store' })
+    .then((res) => (res.ok ? res.json() : null))
+    .then((data) => {
+      neural.starLoading = '';
+      if (!data) return;
+      data.fetchedAt = Date.now();
+      neural.overviewData = data;
+      if (state.viewNeural && state.listing && state.listing.overview && state.scope === scope) {
+        neural.lastSig = '';
+        buildNeural(true);
+      }
+    })
+    .catch(() => {
+      neural.starLoading = '';
+    });
+}
+
+function buildOverviewStar(data) {
+  const items = data.nodes || [];
+  const maxVal = Math.max(...items.map((n) => n.size || 0), 1);
+  const depthColors = ['#5ff3ff', '#8bffc0', '#c9a7ff', '#e8b86a'];
+  const depthGlow = [1, 0.78, 0.56, 0.38];
+  const n = Math.max(1, items.length);
+  neural.parentName = data.scope === 'usb' ? '外部 U 盘总览' : '全盘总览';
+  neural.nodes = items.map((item, i) => {
+    const depth = Math.min(3, Number(item.depth) || 0);
+    const yy = n > 1 ? 1 - (2 * i) / (n - 1) : 0;
+    const ring = Math.sqrt(Math.max(0, 1 - yy * yy));
+    const theta = i * 2.3999632297;
+    const shell = 0.32 + depth * 0.19 + 0.06 * Math.sqrt((item.size || 0) / (maxVal || 1));
+    return {
+      item: {
+        name: item.name,
+        path: item.path,
+        size: item.size,
+        files: item.files,
+        dirs: item.dirs,
+        drive: item.drive,
+        depth,
+        isDir: true,
+        isDrive: depth === 0,
+        isOther: !!item.isOther,
+      },
+      isOverview: true,
+      depth,
+      shape: 7,
+      color: depthColors[depth],
+      vx: Math.cos(theta) * ring * shell,
+      vy: yy * shell,
+      vz: Math.sin(theta) * ring * shell,
+      r: 2.4 + Math.sqrt((item.size || 0) / maxVal) * 7.2 + (depth === 0 ? 4.5 : 0),
+      glow: depthGlow[depth],
+      dustCount: depth <= 1 ? Math.min(16, Math.max(3, Math.ceil(Math.log2((item.files || 0) + 2) * 2.4))) : 0,
+      phase: (i * 0.37) % 1,
+      cx: 0,
+      cy: 0,
+      cz: 0,
+      scale: 1,
+    };
+  });
+  neural.stars = Array.from({ length: 95 }, () => {
+    const z = Math.random() * 2 - 1;
+    const a = Math.random() * Math.PI * 2;
+    const rr = Math.sqrt(Math.max(0, 1 - z * z));
+    return { x: Math.cos(a) * rr, y: z, z: Math.sin(a) * rr, r: 0.4 + Math.random() * 1.1, p: Math.random() * Math.PI * 2 };
+  });
+  const totals = data.totals || {};
+  const legend = [
+    { label: `${data.scope === 'usb' ? 'U 盘根目录' : '磁盘根目录'}`, symbol: '◉', color: '#5ff3ff', size: 0, note: `${fmtNum(items.filter((i) => i.depth === 0).length)} 个` },
+    { label: '二级目录', symbol: '◯', color: '#8bffc0', size: 0, note: `${fmtNum(items.filter((i) => i.depth === 1).length)} 个` },
+    { label: '文件星尘（全部文件）', symbol: '✦', color: '#bdefff', size: 0, note: `${fmtNum(totals.files || 0)} 个` },
+  ];
+  renderNeuralLegend(legend);
+  const parentEl = $('#neuralParent');
+  if (parentEl) parentEl.textContent = neural.parentName;
+  neural.lastSig = `overview:${data.scope}:${data.generatedAt}:${items.length}`;
+  neural.lastBuild = Date.now();
+  if (neural.visible) startNeural();
+}
+
+function buildNeural(force) {
+  if (!state.viewNeural || !neural.ctx || !state.listing) return;
+  const L = state.listing;
+  if (L.overview) {
+    if (neural.overviewData && neural.overviewData.scope === state.scope) {
+      const sig = `overview:${state.scope}:${neural.overviewData.generatedAt}:${(neural.overviewData.nodes || []).length}`;
+      if (sig !== neural.lastSig || !neural.nodes.length) buildOverviewStar(neural.overviewData);
+      else if (neural.visible) startNeural();
+    } else {
+      const parentEl = $('#neuralParent');
+      if (parentEl) parentEl.textContent = state.scope === 'usb' ? '外部 U 盘总览' : '全盘总览';
+      startNeural();
+    }
+    ensureStarOverview(state.scope);
+    return;
+  }
+  const all = (L.children || []).filter((c) => c.size > 0).sort((a, b) => b.size - a.size);
+  const cap = 620;
+  const items = all.slice(0, cap);
+  if (all.length > cap) {
+    const rest = all.slice(cap);
+    items.push({
+      name: `其他 ${rest.length} 项`,
+      size: rest.reduce((s, c) => s + (c.size || 0), 0),
+      files: rest.reduce((s, c) => s + (c.files || 0), 0),
+      isOther: true,
+      path: null,
+      drive: '',
+    });
+  }
+  const sig = `${state.path}|${state.scope}|${items.map((i) => `${i.path || i.name}:${i.size}`).join('|')}`;
+  if (!force && sig === neural.lastSig) return;
+  neural.lastSig = sig;
+  neural.lastBuild = Date.now();
+
+  const formats = new Map();
+  for (const it of items) {
+    if (it.isOther || it.isDir || it.isDrive) continue;
+    const ext = neuralExt(it.name);
+    const v = formats.get(ext) || { ext, bytes: 0, files: 0 };
+    v.bytes += it.size || 0;
+    v.files += 1;
+    formats.set(ext, v);
+  }
+  const formatList = [...formats.values()].sort((a, b) => b.bytes - a.bytes);
+  const extShape = new Map();
+  const extColor = new Map();
+  const shapeSlots = [0, 1, 2, 3, 4, 5, 6, 8];
+  formatList.slice(0, shapeSlots.length).forEach((f, i) => {
+    extShape.set(f.ext, shapeSlots[i]);
+    extColor.set(f.ext, PALETTE[(i + 2) % PALETTE.length]);
+  });
+  let otherUsed = false;
+  const legend = [];
+  const folderBytes = items.filter((i) => i.isDir || i.isDrive).reduce((s, i) => s + (i.size || 0), 0);
+  legend.push({ label: '文件夹', symbol: NEURAL_SHAPES[7].symbol, color: '#9beeff', size: folderBytes });
+  formatList.slice(0, shapeSlots.length).forEach((f, i) => {
+    legend.push({
+      label: `.${f.ext} · ${neuralCategory(f.ext)}`,
+      symbol: NEURAL_SHAPES[shapeSlots[i]].symbol,
+      color: PALETTE[(i + 2) % PALETTE.length],
+      size: f.bytes,
+    });
+  });
+  if (formatList.length > shapeSlots.length) {
+    otherUsed = true;
+    legend.push({
+      label: '其他格式',
+      symbol: NEURAL_SHAPES[9].symbol,
+      color: '#ff9fcf',
+      size: formatList.slice(shapeSlots.length).reduce((s, f) => s + f.bytes, 0),
+    });
+  }
+
+  const maxVal = Math.max(...items.map((i) => i.size || 0), 1);
+  const parentName = L.overview ? (state.scope === 'usb' ? '外部 U 盘' : '磁盘总览') : L.name || L.path;
+  neural.parentName = parentName;
+  neural.nodes = items.map((item, i) => {
+    const isDir = !!(item.isDir || item.isDrive);
+    const ext = isDir ? '' : neuralExt(item.name);
+    const mapped = extShape.has(ext);
+    const shape = isDir ? 7 : mapped ? extShape.get(ext) : 9;
+    const color = isDir ? '#9beeff' : mapped ? extColor.get(ext) : '#ff9fcf';
+    const n = Math.max(1, items.length);
+    const yy = n > 1 ? 1 - (2 * i) / (n - 1) : 0;
+    const ring = Math.sqrt(Math.max(0, 1 - yy * yy));
+    const theta = i * 2.3999632297;
+    const shell = 0.7 + 0.27 * Math.sqrt((item.size || 0) / (maxVal || 1)) + (isDir ? 0.03 : 0);
+    return {
+      item,
+      shape,
+      color,
+      vx: Math.cos(theta) * ring * shell,
+      vy: yy * shell,
+      vz: Math.sin(theta) * ring * shell,
+      r: 2.2 + Math.sqrt((item.size || 0) / maxVal) * 8.8 + (isDir ? 1.6 : 0),
+      phase: (i * 0.37) % 1,
+      showLabel: false,
+      cx: 0,
+      cy: 0,
+      cz: 0,
+      scale: 1,
+    };
+  });
+  otherUsed = otherUsed || false;
+
+  neural.stars = Array.from({ length: 95 }, () => {
+    const z = Math.random() * 2 - 1;
+    const a = Math.random() * Math.PI * 2;
+    const rr = Math.sqrt(Math.max(0, 1 - z * z));
+    return {
+      x: Math.cos(a) * rr,
+      y: z,
+      z: Math.sin(a) * rr,
+      r: 0.4 + Math.random() * 1.2,
+      p: Math.random() * Math.PI * 2,
+    };
+  });
+  const parentEl = $('#neuralParent');
+  if (parentEl) parentEl.textContent = parentName;
+  renderNeuralLegend(legend);
+  if (neural.visible) startNeural();
+}
+
+function renderNeuralLegend(entries) {
+  const el = $('#neuralLegend');
+  if (!el) return;
+  if (!entries.length) {
+    el.innerHTML = '<div class="neural-legend-head">粒子图例</div><div class="nl-item">暂无文件</div>';
+    return;
+  }
+  el.innerHTML =
+    '<div class="neural-legend-head">粒子图例</div>' +
+    entries.slice(0, 10).map((e) =>
+      `<div class="nl-item"><span class="nl-shape" style="color:${e.color}">${e.symbol}</span><span class="nl-name">${esc(e.label)}</span><span class="nl-size">${esc(e.note || fmtBytes(e.size))}</span></div>`
+    ).join('');
+}
+
+function startNeural() {
+  resizeNeural();
+  if (!neural.visible) {
+    neural.visible = true;
+    neural.raf = requestAnimationFrame(animateNeural);
+  }
+}
+
+function stopNeural() {
+  neural.visible = false;
+  if (neural.raf) cancelAnimationFrame(neural.raf);
+  neural.raf = 0;
+  neural.hover = null;
+  hideNeuralTip();
+}
+
+function animateNeural(ts) {
+  if (!neural.visible) {
+    neural.raf = 0;
+    return;
+  }
+  neural.raf = requestAnimationFrame(animateNeural);
+  neural.time = ts || performance.now();
+  if (neural.time - neural.lastFrame < 32) return;
+  neural.lastFrame = neural.time;
+  return drawStar3D();
+  const ctx = neural.ctx;
+  const W = neural.width;
+  const H = neural.height;
+  const cx = W / 2;
+  const cy = H / 2;
+  const maxR = Math.min(W, H) * 0.42;
+  const inner = Math.min(64, maxR * 0.2);
+
+  ctx.clearRect(0, 0, W, H);
+
+  ctx.save();
+  ctx.strokeStyle = 'rgba(95,243,255,0.045)';
+  ctx.lineWidth = 1;
+  for (let i = 1; i <= 4; i += 1) {
+    ctx.beginPath();
+    ctx.arc(cx, cy, (maxR / 4) * i, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  for (let i = 0; i < 12; i += 1) {
+    const a = (i / 12) * Math.PI * 2;
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(a) * inner, cy + Math.sin(a) * inner);
+    ctx.lineTo(cx + Math.cos(a) * maxR, cy + Math.sin(a) * maxR);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  for (const s of neural.stars) {
+    const tw = 0.2 + 0.8 * Math.abs(Math.sin(neural.time * 0.001 + s.p));
+    ctx.fillStyle = `rgba(190,240,250,${0.08 + tw * 0.16})`;
+    ctx.beginPath();
+    ctx.arc(s.x * W, s.y * H, s.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  drawNeuralGeometry(ctx, W, H, neural.time);
+
+  const pulse = 0.5 + 0.5 * Math.sin(neural.time * 0.0018);
+  ctx.save();
+  ctx.strokeStyle = 'rgba(95,243,255,0.34)';
+  ctx.lineWidth = 1;
+  for (let i = 0; i < 3; i += 1) {
+    ctx.beginPath();
+    ctx.arc(cx, cy, 18 + i * 9 + pulse * 5, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.fillStyle = 'rgba(95,243,255,0.9)';
+  ctx.shadowColor = '#5ff3ff';
+  ctx.shadowBlur = 18;
+  ctx.beginPath();
+  ctx.arc(cx, cy, 4.5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  const name = neural.parentName || '';
+  ctx.save();
+  ctx.font = '600 10px "Cascadia Mono", Consolas, monospace';
+  ctx.textAlign = 'center';
+  ctx.fillStyle = 'rgba(225,250,255,0.82)';
+  ctx.fillText(name.length > 24 ? name.slice(0, 22) + '…' : name, cx, cy + 34);
+  ctx.restore();
+
+  for (const node of neural.nodes) {
+    const angle = node.angle + neural.time * 0.000018;
+    const radius = inner + (maxR - inner) * node.normalized;
+    const breathe = 1 + Math.sin(neural.time * 0.0007 + node.phase * Math.PI * 2) * 0.018;
+    const x = cx + Math.cos(angle) * radius * breathe;
+    const y = cy + Math.sin(angle) * radius * breathe;
+    node.cx = x;
+    node.cy = y;
+  }
+
+  if (neural.nodes.length > 1 && neural.nodes[0].cx) {
+    const step = Math.max(1, Math.floor(neural.nodes.length / 72));
+    ctx.save();
+    ctx.lineWidth = 0.55;
+    for (let i = 0; i < neural.nodes.length; i += step) {
+      const a = neural.nodes[i];
+      const b = neural.nodes[(i + step * 2) % neural.nodes.length];
+      if (!a.cx || !b.cx) continue;
+      ctx.strokeStyle = i % 3 === 0 ? 'rgba(139,255,192,0.045)' : 'rgba(95,243,255,0.035)';
+      ctx.beginPath();
+      ctx.moveTo(a.cx, a.cy);
+      ctx.lineTo(b.cx, b.cy);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  for (const node of neural.nodes) {
+    const x = node.cx;
+    const y = node.cy;
+    const angle = node.angle + neural.time * 0.000018;
+
+    ctx.save();
+    ctx.strokeStyle = hexA(node.color, node === neural.hover ? 0.55 : 0.13);
+    ctx.lineWidth = node === neural.hover ? 1.4 : 0.8;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(x, y);
+    ctx.stroke();
+    const t = (neural.time * 0.00022 + node.phase) % 1;
+    ctx.fillStyle = hexA(node.color, 0.45);
+    ctx.beginPath();
+    ctx.arc(cx + (x - cx) * t, cy + (y - cy) * t, 1.3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    if (node.item.isDir || node.item.isDrive) {
+      const files = node.item.files || 0;
+      const satellites = Math.min(9, Math.max(2, Math.ceil(Math.log10(files + 2) * 3)));
+      ctx.save();
+      for (let s = 0; s < satellites; s += 1) {
+        const sa = angle + (s / satellites) * Math.PI * 2;
+        ctx.strokeStyle = hexA(node.color, 0.2);
+        ctx.beginPath();
+        ctx.moveTo(x, y);
+        ctx.lineTo(x + Math.cos(sa) * (node.r + 9), y + Math.sin(sa) * (node.r + 9));
+        ctx.stroke();
+        ctx.fillStyle = hexA(node.color, 0.5);
+        ctx.beginPath();
+        ctx.arc(x + Math.cos(sa) * (node.r + 9), y + Math.sin(sa) * (node.r + 9), 0.9, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    const hr = node === neural.hover ? node.r * 1.45 : node.r;
+    drawNeuralShape(ctx, node.shape, x, y, hr, angle + neural.time * 0.00025, node.color);
+  }
+}
+
+function drawStar3D() {
+  const ctx = neural.ctx;
+  if (!ctx) return;
+  const W = neural.width;
+  const H = neural.height;
+  const cx = W / 2;
+  const cy = H / 2;
+  const maxR = Math.min(W, H) * 0.43;
+  const zoom = neural.zoom;
+  const yaw = neural.yaw;
+  const pitch = neural.pitch;
+  if (neural.auto && !neural.dragging) neural.yaw += 0.00125;
+
+  const cyaw = Math.cos(yaw);
+  const syaw = Math.sin(yaw);
+  const cp = Math.cos(pitch);
+  const sp = Math.sin(pitch);
+  const project = (x, y, z) => {
+    const x1 = x * cyaw - z * syaw;
+    const z1 = x * syaw + z * cyaw;
+    const y1 = y * cp - z1 * sp;
+    const z2 = y * sp + z1 * cp;
+    const s = 1 - z2 * 0.28;
+    return { x: cx + x1 * maxR * s * zoom, y: cy + y1 * maxR * s * zoom, z: z2, s };
+  };
+
+  ctx.clearRect(0, 0, W, H);
+  const glow = ctx.createRadialGradient(cx, cy, 8, cx, cy, maxR * 1.4);
+  glow.addColorStop(0, 'rgba(95,243,255,0.07)');
+  glow.addColorStop(0.45, 'rgba(95,243,255,0.025)');
+  glow.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = glow;
+  ctx.fillRect(0, 0, W, H);
+
+  for (const s of neural.stars) {
+    const p = project(s.x * 1.2, s.y * 1.2, s.z * 1.2);
+    const tw = 0.15 + 0.6 * Math.abs(Math.sin(neural.time * 0.001 + s.p));
+    ctx.fillStyle = `rgba(190,240,250,${(0.05 + tw * 0.18) * (1 - p.z * 0.22)})`;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, s.r * (0.65 + p.s * 0.6), 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.save();
+  ctx.setLineDash([2, 8]);
+  ctx.lineWidth = 0.8;
+  const rings = [
+    [1, 0, 0],
+    [0, 1, 0],
+    [0, 0, 1],
+  ];
+  for (let k = 0; k < rings.length; k += 1) {
+    ctx.strokeStyle = k === 0 ? 'rgba(95,243,255,0.16)' : k === 1 ? 'rgba(201,167,255,0.13)' : 'rgba(139,255,192,0.12)';
+    ctx.beginPath();
+    for (let i = 0; i <= 72; i += 1) {
+      const a = (i / 72) * Math.PI * 2;
+      let x;
+      let y;
+      let z;
+      if (k === 0) {
+        x = Math.cos(a);
+        y = Math.sin(a);
+        z = 0;
+      } else if (k === 1) {
+        x = 0;
+        y = Math.cos(a);
+        z = Math.sin(a);
+      } else {
+        x = Math.cos(a);
+        y = 0;
+        z = Math.sin(a);
+      }
+      const p = project(x, y, z);
+      if (i === 0) ctx.moveTo(p.x, p.y);
+      else ctx.lineTo(p.x, p.y);
+    }
+    ctx.stroke();
+  }
+  ctx.strokeStyle = 'rgba(95,243,255,0.09)';
+  for (const lat of [-0.62, 0, 0.62]) {
+    const rr = Math.sqrt(1 - lat * lat);
+    ctx.beginPath();
+    for (let i = 0; i <= 56; i += 1) {
+      const a = (i / 56) * Math.PI * 2;
+      const p = project(Math.cos(a) * rr, lat, Math.sin(a) * rr);
+      if (i === 0) ctx.moveTo(p.x, p.y);
+      else ctx.lineTo(p.x, p.y);
+    }
+    ctx.stroke();
+  }
+  for (let m = 0; m < 4; m += 1) {
+    const phi = (m / 4) * Math.PI;
+    ctx.beginPath();
+    for (let i = 0; i <= 48; i += 1) {
+      const a = (i / 48) * Math.PI * 2;
+      const p = project(Math.cos(a) * Math.cos(phi), Math.sin(a), Math.cos(a) * Math.sin(phi));
+      if (i === 0) ctx.moveTo(p.x, p.y);
+      else ctx.lineTo(p.x, p.y);
+    }
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  const axes = [
+    { v: [1.16, 0, 0], color: 'rgba(95,243,255,0.4)' },
+    { v: [0, 1.16, 0], color: 'rgba(201,167,255,0.32)' },
+    { v: [0, 0, 1.16], color: 'rgba(139,255,192,0.32)' },
+  ];
+  for (const axis of axes) {
+    const p = project(axis.v[0], axis.v[1], axis.v[2]);
+    ctx.strokeStyle = axis.color;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(p.x, p.y);
+    ctx.stroke();
+    ctx.fillStyle = axis.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 1.6, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+
+  for (const node of neural.nodes) {
+    const wobble = 1 + Math.sin(neural.time * 0.0008 + node.phase * Math.PI * 2) * 0.012;
+    const p = project(node.vx * wobble, node.vy * wobble, node.vz * wobble);
+    node.cx = p.x;
+    node.cy = p.y;
+    node.cz = p.z;
+    node.scale = p.s;
+    node.rScreen = Math.max(1.6, node.r * (0.5 + p.s * 0.55) * (0.85 + zoom * 0.15));
+  }
+
+  const ordered = neural.nodes.slice().sort((a, b) => b.cz - a.cz);
+
+  if (neural.nodes.length > 1) {
+    const step = Math.max(1, Math.floor(neural.nodes.length / 76));
+    ctx.save();
+    ctx.lineWidth = 0.55;
+    for (let i = 0; i < neural.nodes.length; i += step) {
+      const a = neural.nodes[i];
+      const b = neural.nodes[(i + step * 2) % neural.nodes.length];
+      const alpha = 0.018 + (1 - (a.cz + 1) / 2) * 0.045;
+      ctx.strokeStyle = i % 3 === 0 ? `rgba(139,255,192,${alpha})` : `rgba(95,243,255,${alpha * 0.8})`;
+      ctx.beginPath();
+      ctx.moveTo(a.cx, a.cy);
+      ctx.lineTo(b.cx, b.cy);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  ctx.save();
+  ctx.strokeStyle = 'rgba(95,243,255,0.32)';
+  ctx.lineWidth = 1;
+  for (let i = 0; i < 3; i += 1) {
+    ctx.beginPath();
+    ctx.arc(cx, cy, 17 + i * 8 + Math.sin(neural.time * 0.0018) * 4, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.fillStyle = 'rgba(95,243,255,0.92)';
+  ctx.shadowColor = '#5ff3ff';
+  ctx.shadowBlur = 20;
+  ctx.beginPath();
+  ctx.arc(cx, cy, 4.2, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  ctx.save();
+  ctx.font = '600 10px "Cascadia Mono", Consolas, monospace';
+  ctx.textAlign = 'center';
+  ctx.fillStyle = 'rgba(225,250,255,0.85)';
+  const name = neural.parentName || '';
+  ctx.fillText(name.length > 24 ? name.slice(0, 22) + '…' : name, cx, cy + 34);
+  ctx.restore();
+
+  for (const node of ordered) {
+    const x = node.cx;
+    const y = node.cy;
+    const depthAlpha = 0.24 + (1 - (node.cz + 1) / 2) * 0.76;
+    const isHover = node === neural.hover;
+    ctx.save();
+    ctx.globalAlpha = depthAlpha * (node.glow || 1);
+    ctx.strokeStyle = hexA(node.color, isHover ? 0.6 : 0.16);
+    ctx.lineWidth = isHover ? 1.4 : 0.7;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(x, y);
+    ctx.stroke();
+    const t = (neural.time * 0.0002 + node.phase) % 1;
+    ctx.fillStyle = hexA(node.color, 0.4);
+    ctx.beginPath();
+    ctx.arc(cx + (x - cx) * t, cy + (y - cy) * t, 1.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    if (node.item.isDir || node.item.isDrive) {
+      const files = node.item.files || 0;
+      const satellites = Math.min(9, Math.max(2, Math.ceil(Math.log10(files + 2) * 3)));
+      ctx.save();
+      ctx.globalAlpha = depthAlpha * 0.8 * (node.glow || 1);
+      for (let s = 0; s < satellites; s += 1) {
+        const sa = (s / satellites) * Math.PI * 2 + neural.time * 0.00012;
+        ctx.strokeStyle = hexA(node.color, 0.2);
+        ctx.beginPath();
+        ctx.moveTo(x, y);
+        ctx.lineTo(x + Math.cos(sa) * (node.rScreen + 9), y + Math.sin(sa) * (node.rScreen + 9));
+        ctx.stroke();
+        ctx.fillStyle = hexA(node.color, 0.5);
+        ctx.beginPath();
+        ctx.arc(x + Math.cos(sa) * (node.rScreen + 9), y + Math.sin(sa) * (node.rScreen + 9), 0.9, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    if (node.dustCount) {
+      ctx.save();
+      ctx.globalAlpha = depthAlpha * 0.6;
+      ctx.fillStyle = '#bdefff';
+      for (let s = 0; s < node.dustCount; s += 1) {
+        const sa = s * 2.399963 + node.phase * 6.28;
+        const sr = node.rScreen + 7 + ((s * 7) % 13);
+        const px = x + Math.cos(sa + neural.time * 0.00008) * sr;
+        const py = y + Math.sin(sa + neural.time * 0.00008) * sr;
+        ctx.beginPath();
+        ctx.arc(px, py, 0.65, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    const hr = isHover ? node.rScreen * 1.35 : node.rScreen;
+    ctx.save();
+    ctx.globalAlpha = (isHover ? 1 : depthAlpha) * (node.glow || 1);
+    drawNeuralShape(ctx, node.shape, x, y, hr, neural.time * 0.0002 + node.phase * Math.PI, node.color);
+    ctx.restore();
+  }
+
+  drawNeuralGeometry(ctx, W, H, neural.time);
+}
+
+function drawNeuralGeometry(ctx, W, H, t) {
+  const items = [
+    { x: W * 0.11, y: H * 0.28, s: 42, n: 3, color: 'rgba(95,243,255,0.11)', speed: 0.00012 },
+    { x: W * 0.9, y: H * 0.7, s: 34, n: 6, color: 'rgba(201,167,255,0.10)', speed: -0.00009 },
+    { x: W * 0.16, y: H * 0.82, s: 26, n: 4, color: 'rgba(139,255,192,0.09)', speed: 0.00016 },
+  ];
+  ctx.save();
+  ctx.setLineDash([2, 7]);
+  ctx.lineWidth = 0.8;
+  for (const it of items) {
+    ctx.save();
+    ctx.translate(it.x, it.y);
+    ctx.rotate(t * it.speed);
+    ctx.strokeStyle = it.color;
+    ctx.beginPath();
+    for (let i = 0; i < it.n; i += 1) {
+      const a = (i / it.n) * Math.PI * 2 - Math.PI / 2;
+      const px = Math.cos(a) * it.s;
+      const py = Math.sin(a) * it.s;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(0, 0, it.s * 1.35, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+function drawNeuralShape(ctx, shape, x, y, r, rot, color) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(rot);
+  ctx.beginPath();
+  if (shape === 0) {
+    ctx.arc(0, 0, r, 0, Math.PI * 2);
+  } else if (shape === 1) {
+    ctx.moveTo(0, -r);
+    ctx.lineTo(r * 0.86, r * 0.5);
+    ctx.lineTo(-r * 0.86, r * 0.5);
+    ctx.closePath();
+  } else if (shape === 2) {
+    ctx.rect(-r * 0.8, -r * 0.8, r * 1.6, r * 1.6);
+  } else if (shape === 3) {
+    ctx.moveTo(0, -r);
+    ctx.lineTo(r, 0);
+    ctx.lineTo(0, r);
+    ctx.lineTo(-r, 0);
+    ctx.closePath();
+  } else if (shape === 4 || shape === 8) {
+    const n = shape === 4 ? 6 : 5;
+    for (let i = 0; i < n; i += 1) {
+      const a = -Math.PI / 2 + (i / n) * Math.PI * 2;
+      const px = Math.cos(a) * r;
+      const py = Math.sin(a) * r;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+  } else if (shape === 5) {
+    const n = 5;
+    for (let i = 0; i < n * 2; i += 1) {
+      const rr = i % 2 === 0 ? r : r * 0.44;
+      const a = -Math.PI / 2 + (i / (n * 2)) * Math.PI * 2;
+      const px = Math.cos(a) * rr;
+      const py = Math.sin(a) * rr;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+  } else if (shape === 6) {
+    ctx.moveTo(-r, 0);
+    ctx.lineTo(r, 0);
+    ctx.moveTo(0, -r);
+    ctx.lineTo(0, r);
+  } else if (shape === 7) {
+    ctx.arc(0, 0, r * 0.95, 0, Math.PI * 2);
+  } else {
+    ctx.arc(0, 0, r, Math.PI * 0.2, Math.PI * 1.8);
+    ctx.arc(r * 0.34, 0, r * 0.82, Math.PI * 1.72, Math.PI * 0.28, true);
+    ctx.closePath();
+  }
+  ctx.fillStyle = hexA(color, 0.17);
+  ctx.fill();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1.35;
+  ctx.shadowColor = color;
+  ctx.shadowBlur = 10;
+  ctx.stroke();
+  if (shape === 7) {
+    ctx.beginPath();
+    ctx.arc(0, 0, r * 0.34, 0, Math.PI * 2);
+    ctx.fillStyle = color;
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function showNeuralTip(node, clientX, clientY) {
+  const tip = $('#neuralTip');
+  if (!tip) return;
+  const item = node.item;
+  const format = item.isDir || item.isDrive ? '文件夹' : `.${neuralExt(item.name)}`;
+  tip.innerHTML =
+    `<div class="nt-name">${esc(item.name)}</div>` +
+    `<div class="nt-meta">${esc(format)} · ${fmtBytes(item.size)}</div>` +
+    `<div class="nt-path">${esc(item.path || '')}</div>`;
+  tip.classList.remove('hidden');
+  const wrap = neural.wrap.getBoundingClientRect();
+  let x = clientX - wrap.left + 14;
+  let y = clientY - wrap.top + 14;
+  const tw = tip.offsetWidth;
+  const th = tip.offsetHeight;
+  if (x + tw > wrap.width - 8) x = clientX - wrap.left - tw - 14;
+  if (y + th > wrap.height - 8) y = clientY - wrap.top - th - 14;
+  tip.style.left = Math.max(6, x) + 'px';
+  tip.style.top = Math.max(6, y) + 'px';
+}
+
+function hideNeuralTip() {
+  const tip = $('#neuralTip');
+  if (tip) tip.classList.add('hidden');
+}
+
+/* ------------------------------ 空白处运动的几何图形 ------------------------------ */
+
+const ambient = { canvas: null, ctx: null, shapes: [], w: 0, h: 0, raf: 0, last: 0, reduced: false };
+
+function setupAmbient() {
+  ambient.canvas = $('#ambientCanvas');
+  if (!ambient.canvas) return;
+  ambient.ctx = ambient.canvas.getContext('2d');
+  ambient.reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  resizeAmbient();
+  window.addEventListener('resize', resizeAmbient);
+  for (let i = 0; i < 9; i += 1) {
+    ambient.shapes.push({
+      x: Math.random(),
+      y: Math.random(),
+      s: 22 + Math.random() * 58,
+      rot: Math.random() * Math.PI,
+      spin: (Math.random() - 0.5) * 0.00035,
+      vx: (Math.random() - 0.5) * 0.000018,
+      vy: (Math.random() - 0.5) * 0.000018,
+      type: i % 5,
+      color: PALETTE[i % PALETTE.length],
+    });
+  }
+  if (!ambient.reduced) ambient.raf = requestAnimationFrame(animateAmbient);
+  else drawAmbient(performance.now());
+}
+
+function resizeAmbient() {
+  if (!ambient.canvas) return;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  ambient.w = window.innerWidth;
+  ambient.h = window.innerHeight;
+  ambient.canvas.width = Math.round(ambient.w * dpr);
+  ambient.canvas.height = Math.round(ambient.h * dpr);
+  ambient.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+
+function drawAmbient(ts) {
+  if (!ambient.ctx || !ambient.w) return;
+  const ctx = ambient.ctx;
+  ctx.clearRect(0, 0, ambient.w, ambient.h);
+  for (const s of ambient.shapes) {
+    s.x += s.vx;
+    s.y += s.vy;
+    s.rot += s.spin;
+    if (s.x < -0.08) s.x = 1.08;
+    if (s.x > 1.08) s.x = -0.08;
+    if (s.y < -0.08) s.y = 1.08;
+    if (s.y > 1.08) s.y = -0.08;
+    const x = s.x * ambient.w;
+    const y = s.y * ambient.h;
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(s.rot);
+    ctx.strokeStyle = hexA(s.color, 0.16);
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    if (s.type === 0) {
+      ctx.moveTo(0, -s.s);
+      ctx.lineTo(s.s * 0.86, s.s * 0.5);
+      ctx.lineTo(-s.s * 0.86, s.s * 0.5);
+      ctx.closePath();
+    } else if (s.type === 1) {
+      ctx.rect(-s.s * 0.7, -s.s * 0.7, s.s * 1.4, s.s * 1.4);
+    } else if (s.type === 2) {
+      for (let i = 0; i < 6; i += 1) {
+        const a = (i / 6) * Math.PI * 2;
+        const px = Math.cos(a) * s.s;
+        const py = Math.sin(a) * s.s;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+    } else if (s.type === 3) {
+      ctx.arc(0, 0, s.s * 0.8, 0, Math.PI * 2);
+    } else {
+      ctx.moveTo(-s.s, 0);
+      ctx.lineTo(s.s, 0);
+      ctx.moveTo(0, -s.s);
+      ctx.lineTo(0, s.s);
+    }
+    ctx.stroke();
+    ctx.strokeStyle = hexA(s.color, 0.08);
+    ctx.beginPath();
+    ctx.arc(0, 0, s.s * 1.3, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function animateAmbient(ts) {
+  if (!ambient.ctx) return;
+  ambient.raf = requestAnimationFrame(animateAmbient);
+  if (document.hidden) return;
+  if (ts - ambient.last < 33) return;
+  ambient.last = ts;
+  drawAmbient(ts);
+}
+
+/* ------------------------------ 开场粒子 ------------------------------ */
+
+function startBootParticles() {
+  const canvas = $('#bootParticles');
+  if (!canvas) return null;
+  const ctx = canvas.getContext('2d');
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  let w = window.innerWidth;
+  let h = window.innerHeight;
+  const resize = () => {
+    w = window.innerWidth;
+    h = window.innerHeight;
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  };
+  resize();
+  const particles = Array.from({ length: 100 }, () => {
+    const a = Math.random() * Math.PI * 2;
+    const r = 40 + Math.random() * Math.min(w, h) * 0.46;
+    return { a, r, speed: 0.0004 + Math.random() * 0.0012, size: 0.5 + Math.random() * 1.7, p: Math.random() * 10 };
+  });
+  let raf = 0;
+  const start = performance.now();
+  const draw = (ts) => {
+    raf = requestAnimationFrame(draw);
+    const t = ts - start;
+    ctx.clearRect(0, 0, w, h);
+    const cx = w / 2;
+    const cy = h / 2;
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255,255,255,0.055)';
+    ctx.lineWidth = 1;
+    for (let i = 1; i < 5; i += 1) {
+      ctx.beginPath();
+      ctx.arc(cx, cy, (Math.min(w, h) * 0.07) * i + (t * 0.02) % 20, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.restore();
+    for (const p of particles) {
+      const a = p.a + t * p.speed;
+      const r = p.r + Math.sin(t * 0.002 + p.p) * 12;
+      const x = cx + Math.cos(a) * r;
+      const y = cy + Math.sin(a) * r * 0.62;
+      ctx.fillStyle = `rgba(255,255,255,${0.25 + 0.45 * Math.abs(Math.sin(t * 0.003 + p.p))})`;
+      ctx.beginPath();
+      ctx.arc(x, y, p.size, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    if (t > 700) {
+      ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+      ctx.beginPath();
+      ctx.moveTo(cx - 120, cy);
+      ctx.lineTo(cx + 120, cy);
+      ctx.stroke();
+    }
+  };
+  raf = requestAnimationFrame(draw);
+  return () => cancelAnimationFrame(raf);
+}
+
+/* ------------------------------ 启动 ------------------------------ */
+
+function setupAiNotice() {
+  const badge = $('#aiBadge');
+  const modal = $('#aiModal');
+  if (!badge || !modal) return;
+  const close = () => modal.classList.add('hidden');
+  badge.addEventListener('click', () => modal.classList.remove('hidden'));
+  modal.addEventListener('click', (e) => {
+    if (e.target.closest('[data-ai-close]') || e.target === modal) close();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !modal.classList.contains('hidden')) close();
+  });
+}
+
+init();

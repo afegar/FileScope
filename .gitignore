@@ -1,0 +1,15 @@
+# 大文件 / 本机运行数据：不要提交到 GitHub
+/Data/
+/runtime/
+/FileScope.exe
+/build/app.zip
+/build/node.zip
+/build/stage/
+/build/chrome-test*/
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+
+# 可选：本地截图/调试输出
+/FileScope-GitHub-Source/
