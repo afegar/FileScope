@@ -20,7 +20,7 @@
 ### 下载与更新（看这里）
 
 - 🟢 **第一次下载 / 下载最新版**：点 **[FileScope.exe](https://github.com/afegar/FileScope/releases/latest/download/FileScope.exe)**（或打开右侧 Releases 下载）。
-- 🔄 **已经装过旧版，想升级**：点 **[更新到最新版.cmd](https://github.com/afegar/FileScope/releases/latest/download/%E6%9B%B4%E6%96%B0%E5%88%B0%E6%9C%80%E6%96%B0%E7%89%88.cmd)**，放到旧版 `FileScope.exe` 同一个文件夹，双击运行。
+- 🔄 **已经装过旧版，想升级**：点 **[更新到最新版.cmd](https://raw.githubusercontent.com/afegar/FileScope/main/%E6%9B%B4%E6%96%B0%E5%88%B0%E6%9C%80%E6%96%B0%E7%89%88.cmd)**，放到旧版 `FileScope.exe` 同一个文件夹，双击运行。
 - 更新脚本会自动结束旧进程、下载最新版 exe、清理旧运行时，然后重新启动。
 
 > 当前最新版：**1.5.1** · Windows 10/11 64 位 · 需要 WebView2 Runtime
