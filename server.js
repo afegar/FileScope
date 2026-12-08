@@ -18,12 +18,19 @@ const os = require('os');
 const { spawn, spawnSync, execFile } = require('child_process');
 
 const HOST = '127.0.0.1';
+const IS_WIN = process.platform === 'win32';
 const PORT = Number(process.env.FILE_SCOPE_PORT || 4780);
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const CONCURRENCY = Math.max(6, Math.min(64, Number(process.env.FILE_SCOPE_CONCURRENCY || 48)));
 const TOP_FILES_MAX = 1200;
 const LIST_LIMIT = 1500;
-const APP_VERSION = '1.5.0';
+const APP_VERSION = '1.5.1';
+const MB = 1024 * 1024;
+const APP_MEMORY_LIMIT = (() => {
+  const configured = Number(process.env.FILE_SCOPE_APP_MEMORY_LIMIT_MB || 0);
+  if (configured > 0) return Math.max(256 * MB, Math.min(4096 * MB, configured * MB));
+  return Math.max(768 * MB, Math.min(2048 * MB, Math.floor(os.totalmem() * 0.10)));
+})();
 
 const STATE_DIR = process.env.FILE_SCOPE_STATE_DIR || path.join(__dirname, 'data');
 const DATA_DIR = process.env.FILE_SCOPE_DATA_DIR || STATE_DIR;
@@ -59,6 +66,7 @@ let lastHistoryAt = 0;
 let phase = 'starting';
 let flushTimer = null;
 let flushing = false;
+let lastMemoryTrimAt = 0;
 
 /* ------------------------------ 系统监控 ------------------------------ */
 
@@ -113,11 +121,24 @@ const SUSPICIOUS_EXT = new Set([
 const EXECUTABLE_EXT = new Set(['exe', 'msi', 'jar']);
 const DOUBLE_EXT_RE = /\.(jpe?g|png|gif|bmp|webp|pdf|docx?|xlsx?|pptx?|txt|rtf|mp4|mov|mp3|wav|zip|rar|7z)\.(exe|scr|bat|cmd|com|pif|vbs|vbe|js|jse|wsf|wsh|ps1|hta|cpl|msi|jar|lnk|reg)$/i;
 
-const lower = (p) => p.toLowerCase();
+const lower = (p) => (IS_WIN ? String(p).toLowerCase() : String(p));
 const safePath = (p) =>
   process.platform === 'win32' && p.length >= 248 && !p.startsWith('\\\\?\\')
     ? '\\\\?\\' + p
     : p;
+
+const POSIX_SKIP = new Set([
+  '/proc', '/sys', '/dev', '/run', '/snap',
+  '/var/lib/docker', '/var/lib/containers', '/lost+found',
+]);
+function shouldSkipPosix(p) {
+  if (process.platform === 'win32') return false;
+  const value = String(p);
+  for (const skip of POSIX_SKIP) {
+    if (value === skip || value.startsWith(skip + '/')) return true;
+  }
+  return false;
+}
 
 // ---------------------------------------------------------------------------
 // 数据结构
@@ -270,11 +291,25 @@ function pushError(p, err) {
 }
 
 function driveOf(p) {
-  return String(p).slice(0, 2).toUpperCase();
+  if (IS_WIN) return String(p).slice(0, 2).toUpperCase();
+  const value = String(p);
+  const matched = drives
+    .filter((d) => value === d.root || value.startsWith(d.root === '/' ? '/' : d.root + '/'))
+    .sort((a, b) => b.root.length - a.root.length)[0];
+  return matched ? matched.letter : path.parse(value).root;
 }
 
 function normalizePath(raw) {
   if (!raw) return '';
+  if (!IS_WIN) {
+    let p = path.posix.normalize(String(raw).replace(/\\/g, '/'));
+    if (!p.startsWith('/')) throw httpError(400, '无效路径');
+    if (p.length > 1 && p.endsWith('/')) p = p.slice(0, -1);
+    if (!drives.some((d) => p === d.root || p.startsWith(d.root === '/' ? '/' : d.root + '/'))) {
+      throw httpError(404, '该目录不在监控范围内');
+    }
+    return p;
+  }
   let p = String(raw);
   if (!/^[a-zA-Z]:\\/.test(p)) throw httpError(400, '无效路径');
   p = p.replace(/\//g, '\\');
@@ -389,12 +424,14 @@ function queryDriveMeta() {
 }
 
 function createDrive(letter, meta) {
-  const root = letter + ':\\';
-  const node = new DirNode(letter + ':', root, letter + ':', null);
+  const posix = !IS_WIN;
+  const root = posix ? String(letter) : letter + ':\\';
+  const id = posix ? root : letter + ':';
+  const node = new DirNode(posix ? (root === '/' ? '/' : path.basename(root)) : id, root, id, null);
   nodes.set(lower(root), node);
   const m = meta || {};
   const drive = {
-    letter: letter + ':',
+    letter: id,
     root,
     node,
     removable: !!m.removable,
@@ -428,6 +465,28 @@ function createDrive(letter, meta) {
 }
 
 function discoverDrives() {
+  if (!IS_WIN) {
+    const configured = (process.env.FILE_SCOPE_DRIVES || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const roots = configured.length ? configured : ['/'];
+    for (const root of roots) {
+      try {
+        if (!path.isAbsolute(root) || !fs.statSync(root).isDirectory()) continue;
+      } catch {
+        continue;
+      }
+      if (drives.some((d) => d.root === root)) continue;
+      const drive = createDrive(root, {
+        removable: false,
+        volumeName: root === '/' ? 'Linux 根目录' : path.basename(root) || root,
+      });
+      drives.push(drive);
+      driveByLetter.set(drive.letter, drive);
+    }
+    return;
+  }
   const want = (process.env.FILE_SCOPE_DRIVES || '')
     .split(',')
     .map((s) => s.trim().toUpperCase().replace(/:$/, ''))
@@ -488,6 +547,7 @@ function removeDrive(drive) {
 }
 
 function checkDriveChanges() {
+  if (!IS_WIN) return;
   const known = new Set(drives.map((d) => d.letter));
   const candidates = [];
   for (let c = 65; c <= 90; c++) {
@@ -593,6 +653,7 @@ async function scanOneDir(node, drive, queue) {
     if (ent.isSymbolicLink()) continue; // 跳过 junction / 符号链接，避免环
     if (ent.isDirectory()) {
       const full = path.join(node.path, ent.name);
+      if (shouldSkipPosix(full)) continue;
       const key = lower(full);
       let child = nodes.get(key);
       if (!child) {
@@ -629,6 +690,7 @@ async function scanOneDir(node, drive, queue) {
       const full = path.join(node.path, chunk[j]);
       if (st.isDirectory()) {
         // 扫描过程中类型变化，补建目录节点
+        if (shouldSkipPosix(full)) continue;
         const key = lower(full);
         if (!nodes.has(key)) {
           const child = new DirNode(chunk[j], full, drive.letter, node);
@@ -658,7 +720,8 @@ async function scanOneDir(node, drive, queue) {
 function underActiveScan(p) {
   const lp = lower(p);
   for (const root of activeScans) {
-    if (lp === root || lp.startsWith(root + '\\')) return true;
+    if (lp === root) return true;
+    if (IS_WIN ? lp.startsWith(root + '\\') : lp.startsWith(root === '/' ? '/' : root + '/')) return true;
   }
   return false;
 }
@@ -765,7 +828,7 @@ function addFeed(items) {
   for (const it of items) {
     recentChanges.unshift(it);
   }
-  if (recentChanges.length > 120) recentChanges.length = 120;
+  if (recentChanges.length > 80) recentChanges.length = 80;
   broadcast('changes', items.slice(0, 60));
 }
 
@@ -1047,6 +1110,32 @@ function buildStarData(scope, limit = 2400) {
   };
 }
 
+function systemInfo() {
+  let osName = '未知系统';
+  if (IS_WIN) {
+    const build = Number(String(os.release()).split('.')[2] || 0);
+    osName = build >= 22000 ? 'Windows 11' : 'Windows 10';
+  } else if (process.platform === 'linux') {
+    try {
+      const text = fs.readFileSync('/etc/os-release', 'utf8');
+      const m = text.match(/^PRETTY_NAME="?([^"\n]+)"?/m);
+      osName = m ? m[1] : 'Linux';
+    } catch {
+      osName = 'Linux';
+    }
+  } else if (process.platform === 'darwin') {
+    osName = 'macOS';
+  }
+  return {
+    platform: process.platform,
+    osName,
+    release: os.release(),
+    arch: os.arch(),
+    hostname: os.hostname(),
+    version: APP_VERSION,
+  };
+}
+
 async function buildListing(rawPath, opts = {}) {
   if (!rawPath) {
     const scope = opts.scope === 'usb' ? 'usb' : 'local';
@@ -1161,7 +1250,7 @@ async function buildListing(rawPath, opts = {}) {
     truncated: totalChildren > LIST_LIMIT,
   };
   listingCache.set(key, { t: Date.now(), data });
-  if (listingCache.size > 120) listingCache.delete(listingCache.keys().next().value);
+  if (listingCache.size > 48) listingCache.delete(listingCache.keys().next().value);
   return data;
 }
 
@@ -1257,6 +1346,7 @@ function statusPayload() {
     now: Date.now(),
     startedAt: STARTED_AT,
     version: APP_VERSION,
+    platform: process.platform,
     dataDir: DATA_DIR,
     phase,
     scanning: drives.some((d) => d.state === 'scanning'),
@@ -1527,6 +1617,10 @@ function sendJson(res, status, data) {
 async function handleApi(req, res, url) {
   const p = url.pathname;
 
+  if (p === '/api/system') {
+    return sendJson(res, 200, systemInfo());
+  }
+
   if (p === '/api/status') {
     return sendJson(res, 200, statusPayload());
   }
@@ -1560,10 +1654,27 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, typesPayload(limit));
   }
 
+function appMemoryUsed() {
+  return Math.max(Number(procSnapshot.groupWs) || 0, process.memoryUsage().rss || 0);
+}
+
+function trimAppMemory() {
+  const used = appMemoryUsed();
+  if (used < APP_MEMORY_LIMIT) return false;
+  if (Date.now() - lastMemoryTrimAt < 30000) return false;
+  listingCache.clear();
+  if (recentChanges.length > 40) recentChanges.length = 40;
+  if (history.length > 1440) history.splice(0, history.length - 1440);
+  lastMemoryTrimAt = Date.now();
+  return true;
+}
+
   if (p === '/api/memory') {
     const m = process.memoryUsage();
     const total = os.totalmem();
     const free = os.freemem();
+    const trimmed = trimAppMemory();
+    const usedApp = appMemoryUsed();
     return sendJson(res, 200, {
       rss: m.rss,
       heapTotal: m.heapTotal,
@@ -1580,6 +1691,10 @@ async function handleApi(req, res, url) {
       system: { total, free, used: total - free },
       processCount: procSnapshot.total,
       appProcesses: procSnapshot.groupWs || 0,
+      appUsed: usedApp,
+      appLimit: APP_MEMORY_LIMIT,
+      overLimit: usedApp > APP_MEMORY_LIMIT,
+      trimmed,
     });
   }
 
@@ -1648,7 +1763,9 @@ async function handleApi(req, res, url) {
       } catch {}
     }
     try {
-      const child = spawn('explorer.exe', [full], {
+      const command = IS_WIN ? 'explorer.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open';
+      const args = IS_WIN ? [full] : [full];
+      const child = spawn(command, args, {
         detached: true,
         stdio: 'ignore',
         windowsHide: true,
@@ -1680,17 +1797,37 @@ async function handleApi(req, res, url) {
   if (p === '/api/reveal') {
     const target = url.searchParams.get('path');
     if (!target) return sendJson(res, 400, { error: '缺少 path' });
+    let full;
+    try {
+      full = normalizePath(target);
+    } catch (err) {
+      return sendJson(res, err.status || 400, { error: err.message });
+    }
     let ok = false;
     try {
-      ok = fs.existsSync(safePath(target));
+      ok = fs.existsSync(safePath(full));
     } catch {
       ok = false;
     }
     if (!ok) return sendJson(res, 404, { error: '文件不存在' });
+    if (IS_WIN && LAUNCHER_EXE) {
+      try {
+        fs.writeFileSync(path.join(STATE_DIR, 'reveal-request.txt'), full, 'utf8');
+        return sendJson(res, 200, { ok: true, native: true });
+      } catch {}
+    }
     try {
-      spawn('explorer.exe', ['/select,', target], { detached: true, stdio: 'ignore' }).unref();
+      const folder = path.dirname(full);
+      if (IS_WIN) {
+        // 直接打开所在文件夹。explorer.exe /select 在部分 Windows 上会
+        // 复用后台窗口或不出现在前台，改为打开目录更稳定。
+        spawn('explorer.exe', [folder], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+      } else {
+        const command = process.platform === 'darwin' ? 'open' : 'xdg-open';
+        spawn(command, process.platform === 'darwin' ? ['-R', full] : [folder], { detached: true, stdio: 'ignore' }).unref();
+      }
     } catch {
-      return sendJson(res, 500, { error: '无法打开资源管理器' });
+      return sendJson(res, 500, { error: '无法打开文件所在位置' });
     }
     return sendJson(res, 200, { ok: true });
   }
@@ -1785,11 +1922,9 @@ async function listenWithFallback() {
 
 function openBrowser(url) {
   try {
-    const child = spawn('cmd.exe', ['/c', 'start', '', url], {
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: true,
-    });
+    const child = IS_WIN
+      ? spawn('cmd.exe', ['/c', 'start', '', url], { detached: true, stdio: 'ignore', windowsHide: true })
+      : spawn(process.platform === 'darwin' ? 'open' : 'xdg-open', [url], { detached: true, stdio: 'ignore' });
     child.unref();
   } catch {
     /* 用户可手动打开 */
@@ -1798,6 +1933,27 @@ function openBrowser(url) {
 
 function sampleNetwork() {
   if (netBusy) return;
+  if (!IS_WIN) {
+    netBusy = true;
+    fs.readFile('/proc/net/dev', 'utf8', (err, text) => {
+      netBusy = false;
+      if (err) {
+        netSnapshot.error = err.message;
+        return;
+      }
+      let rx = 0;
+      let tx = 0;
+      for (const line of text.split('\n')) {
+        const m = line.match(/^\s*[^:]+:\s*(\d+)\s+\d+\s+\d+\s+\d+\s+\d+\s+\d+\s+\d+\s+\d+\s+(\d+)/);
+        if (m) {
+          rx += Number(m[1]);
+          tx += Number(m[2]);
+        }
+      }
+      updateNetworkCounters(rx, tx);
+    });
+    return;
+  }
   netBusy = true;
   execFile('netstat.exe', ['-e'], { windowsHide: true, timeout: 1500, encoding: 'buffer' }, (err, stdout) => {
     netBusy = false;
@@ -1816,41 +1972,43 @@ function sampleNetwork() {
       netSnapshot.error = '无法解析网络计数器';
       return;
     }
-    const rx = Number(m[1]);
-    const tx = Number(m[2]);
-    const now = Date.now();
-    if (netPrev && now > netPrev.at) {
-      const dt = (now - netPrev.at) / 1000;
-      let dr = rx - netPrev.rx;
-      let ds = tx - netPrev.tx;
-      if (dr < 0 || ds < 0) {
-        dr = 0;
-        ds = 0;
-      }
-      const down = dr / dt;
-      const up = ds / dt;
-      netSnapshot = {
-        at: now,
-        down,
-        up,
-        totalDown: rx,
-        totalUp: tx,
-        error: null,
-      };
-      netHistory.push({ t: now, down, up });
-      while (netHistory.length > NET_HISTORY_MAX) netHistory.shift();
-    } else {
-      netSnapshot = {
-        at: now,
-        down: 0,
-        up: 0,
-        totalDown: rx,
-        totalUp: tx,
-        error: null,
-      };
-    }
-    netPrev = { rx, tx, at: now };
+    updateNetworkCounters(Number(m[1]), Number(m[2]));
   });
+}
+
+function updateNetworkCounters(rx, tx) {
+  const now = Date.now();
+  if (netPrev && now > netPrev.at) {
+    const dt = (now - netPrev.at) / 1000;
+    let dr = rx - netPrev.rx;
+    let ds = tx - netPrev.tx;
+    if (dr < 0 || ds < 0) {
+      dr = 0;
+      ds = 0;
+    }
+    const down = dr / dt;
+    const up = ds / dt;
+    netSnapshot = {
+      at: now,
+      down,
+      up,
+      totalDown: rx,
+      totalUp: tx,
+      error: null,
+    };
+    netHistory.push({ t: now, down, up });
+    while (netHistory.length > NET_HISTORY_MAX) netHistory.shift();
+  } else {
+    netSnapshot = {
+      at: now,
+      down: 0,
+      up: 0,
+      totalDown: rx,
+      totalUp: tx,
+      error: null,
+    };
+  }
+  netPrev = { rx, tx, at: now };
 }
 
 function networkPayload() {
@@ -1880,20 +2038,30 @@ while ($true) {
     }
   }
   $list = New-Object System.Collections.ArrayList
-  foreach ($p in (Get-Process)) {
-    if ($p.Id -le 4 -or $p.Id -eq $PID) { continue }
+  $procMap = @{}
+  Get-Process | ForEach-Object { $procMap[[int]$_.Id] = $_ }
+  foreach ($p in (Get-CimInstance Win32_Process)) {
+    if ($p.ProcessId -le 4 -or $p.ProcessId -eq $PID) { continue }
+    $proc = $procMap[[int]$p.ProcessId]
+    if (-not $proc) { continue }
+    $name = [string]$p.Name
+    if ($name.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) {
+      $name = $name.Substring(0, $name.Length - 4)
+    }
     [void]$list.Add([pscustomobject]@{
-      pid = [int]$p.Id
-      name = [string]$p.ProcessName
-      ws = [long]$p.WorkingSet64
-      priv = [long]$p.PrivateMemorySize64
-      cpu = [double]$p.CPU
-      conn = [int]$conns[$p.Id]
+      pid = [int]$p.ProcessId
+      ppid = [int]$p.ParentProcessId
+      name = $name
+      ws = [long]$proc.WorkingSet64
+      priv = [long]$proc.PrivateMemorySize64
+      cpu = [double]$proc.CPU
+      conn = [int]$conns[$p.ProcessId]
     })
   }
   [pscustomobject]@{
     t = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     self = [int]$PID
+    node = ${process.pid}
     procs = $list
     disks = $disks
   } | ConvertTo-Json -Compress -Depth 3
@@ -1903,6 +2071,11 @@ while ($true) {
 
 function startProcessSampler() {
   if (procChild || procStopping) return;
+  if (!IS_WIN) {
+    procSnapshot.error = 'Linux 暂不支持逐进程内存排行';
+    procSnapshot.at = Date.now();
+    return;
+  }
   try {
     procChild = spawn(
       'powershell.exe',
@@ -1953,6 +2126,43 @@ function updateProcessSnapshot(obj) {
   const list = [];
   const groupNames = new Set(['filescope', 'node', 'msedgewebview2']);
   let groupWs = 0;
+  const byPid = new Map();
+  for (const p of obj.procs) {
+    const pid = Number(p.pid);
+    if (pid) byPid.set(pid, p);
+  }
+  const nodePid = Number(obj.node) || 0;
+  let rootPid = 0;
+  let cursor = nodePid;
+  for (let depth = 0; depth < 12 && cursor; depth += 1) {
+    const p = byPid.get(cursor);
+    if (!p) break;
+    const name = String(p.name || '').toLowerCase();
+    if (name === 'filescope') {
+      rootPid = cursor;
+      break;
+    }
+    cursor = Number(p.ppid) || 0;
+  }
+  const groupSet = new Set();
+  if (rootPid) {
+    const childMap = new Map();
+    for (const p of obj.procs) {
+      const pid = Number(p.pid);
+      const ppid = Number(p.ppid);
+      if (!pid || !ppid) continue;
+      if (!childMap.has(ppid)) childMap.set(ppid, []);
+      childMap.get(ppid).push(pid);
+    }
+    const stack = [rootPid];
+    while (stack.length) {
+      const pid = stack.pop();
+      if (!pid || groupSet.has(pid)) continue;
+      groupSet.add(pid);
+      const children = childMap.get(pid);
+      if (children) stack.push(...children);
+    }
+  }
 
   for (const p of obj.procs) {
     const pid = Number(p.pid);
@@ -1971,7 +2181,11 @@ function updateProcessSnapshot(obj) {
       if (!isFinite(cpu)) cpu = 0;
     }
     procPrev.set(pid, { cpu: cpuTotal, at: now });
-    if (groupNames.has(name.toLowerCase())) groupWs += ws;
+    if (rootPid) {
+      if (groupSet.has(pid) && groupNames.has(name.toLowerCase())) groupWs += ws;
+    } else if (pid === nodePid) {
+      groupWs += ws;
+    }
     list.push({
       pid,
       name,

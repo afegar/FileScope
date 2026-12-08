@@ -15,14 +15,14 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("磁盘文件实时监控")]
 [assembly: AssemblyProduct("FileScope")]
 [assembly: AssemblyCompany("FileScope")]
-[assembly: AssemblyVersion("1.5.0.0")]
-[assembly: AssemblyFileVersion("1.5.0.0")]
+[assembly: AssemblyVersion("1.5.1.0")]
+[assembly: AssemblyFileVersion("1.5.1.0")]
 
 namespace FileScopeLauncher
 {
     internal static class Program
     {
-        private const string VersionText = "1.5.0";
+        private const string VersionText = "1.5.1";
         private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string RunName = "FileScope";
 
@@ -442,8 +442,72 @@ namespace FileScopeLauncher
         private static void StartOpenTimer()
         {
             openTimer = new System.Windows.Forms.Timer { Interval = 300 };
-            openTimer.Tick += delegate { CheckOpenRequest(); };
+            openTimer.Tick += delegate { CheckOpenRequest(); CheckRevealRequest(); };
             openTimer.Start();
+        }
+
+        private static void CheckRevealRequest()
+        {
+            try
+            {
+                string requestFile = Path.Combine(stateDir, "reveal-request.txt");
+                if (!File.Exists(requestFile)) return;
+                string target = File.ReadAllText(requestFile).Trim();
+                try
+                {
+                    File.Delete(requestFile);
+                }
+                catch { }
+                if (string.IsNullOrEmpty(target)) return;
+                if (!File.Exists(target) && !Directory.Exists(target)) return;
+
+                LogLine("reveal in explorer: " + target);
+                RevealInExplorer(target);
+            }
+            catch (Exception ex)
+            {
+                LogLine("reveal failed: " + ex.Message);
+            }
+        }
+
+        private static void RevealInExplorer(string target)
+        {
+            string full = Path.GetFullPath(target);
+            string parent = Path.GetDirectoryName(full.TrimEnd(
+                Path.DirectorySeparatorChar,
+                Path.AltDirectorySeparatorChar
+            ));
+            string root = Path.GetPathRoot(full);
+
+            // 盘符根目录 / 文件系统根目录：直接打开该目录
+            if (string.IsNullOrEmpty(parent) ||
+                string.Equals(full.TrimEnd(Path.DirectorySeparatorChar), root.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase))
+            {
+                Process.Start(new ProcessStartInfo(full) { UseShellExecute = true });
+                return;
+            }
+
+            IntPtr folderPidl = IntPtr.Zero;
+            IntPtr itemPidl = IntPtr.Zero;
+            uint attrs;
+            int hrFolder = SHParseDisplayName(parent, IntPtr.Zero, out folderPidl, 0, out attrs);
+            int hrItem = SHParseDisplayName(full, IntPtr.Zero, out itemPidl, 0, out attrs);
+            try
+            {
+                if (hrFolder == 0 && hrItem == 0)
+                {
+                    int hr = SHOpenFolderAndSelectItems(folderPidl, 1, new[] { itemPidl }, 0);
+                    if (hr == 0) return;
+                }
+            }
+            finally
+            {
+                if (hrFolder == 0 && folderPidl != IntPtr.Zero) ILFree(folderPidl);
+                if (hrItem == 0 && itemPidl != IntPtr.Zero) ILFree(itemPidl);
+            }
+
+            // 某些 shell 环境不支持选中时，退回到打开父目录
+            Process.Start(new ProcessStartInfo(parent) { UseShellExecute = true });
         }
 
         private static void CheckOpenRequest()
@@ -914,6 +978,15 @@ namespace FileScopeLauncher
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern bool SetDllDirectory(string lpPathName);
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        private static extern int SHParseDisplayName(string pszName, IntPtr pbc, out IntPtr ppidl, uint sfgaoIn, out uint psfgaoOut);
+
+        [DllImport("shell32.dll")]
+        private static extern int SHOpenFolderAndSelectItems(IntPtr pidlFolder, uint cidl, IntPtr[] apidl, uint dwFlags);
+
+        [DllImport("shell32.dll")]
+        private static extern void ILFree(IntPtr pidl);
     }
 
     internal sealed class TrayContext : ApplicationContext

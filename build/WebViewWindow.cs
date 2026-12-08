@@ -74,10 +74,13 @@ namespace FileScopeLauncher
                 await webView.EnsureCoreWebView2Async(env);
                 var settings = webView.CoreWebView2.Settings;
                 settings.AreDevToolsEnabled = false;
-                settings.AreDefaultContextMenusEnabled = false;
+                // 允许网页收到 contextmenu 事件；页面会 preventDefault，
+                // 不会弹出 WebView2 自带菜单。
+                settings.AreDefaultContextMenusEnabled = true;
                 settings.IsStatusBarEnabled = false;
                 settings.IsZoomControlEnabled = true;
                 webView.CoreWebView2.WebMessageReceived += OnWebMessageReceived;
+                webView.CoreWebView2.ContextMenuRequested += OnContextMenuRequested;
                 webView.CoreWebView2.NavigationCompleted += delegate(object s, CoreWebView2NavigationCompletedEventArgs args)
                 {
                     Program.LogMessage(
@@ -127,6 +130,24 @@ namespace FileScopeLauncher
             catch (Exception ex)
             {
                 Program.LogMessage("web message failed: " + ex.Message);
+            }
+        }
+
+        private void OnContextMenuRequested(object sender, CoreWebView2ContextMenuRequestedEventArgs e)
+        {
+            try
+            {
+                // 即使 JavaScript 的 contextmenu 被 WebView2 或页面设置影响，
+                // 也由原生层把坐标交给页面，找出当前文件并请求定位。
+                e.Handled = true;
+                var p = e.Location;
+                webView.CoreWebView2.ExecuteScriptAsync(
+                    "window.__fileScopeRevealAt && window.__fileScopeRevealAt(" + p.X + "," + p.Y + ")"
+                );
+            }
+            catch (Exception ex)
+            {
+                Program.LogMessage("context menu failed: " + ex.Message);
             }
         }
 

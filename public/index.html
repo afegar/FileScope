@@ -20,10 +20,19 @@
   <span class="boot-corner tl"></span><span class="boot-corner tr"></span>
   <span class="boot-corner bl"></span><span class="boot-corner br"></span>
   <div class="boot-center">
-    <div class="boot-sigil"><i></i><i></i><i></i><i></i></div>
-    <div class="boot-title" data-text="FILESCOPE">FILESCOPE</div>
-    <div class="boot-sub">文件大小实时监控</div>
-    <div class="boot-bar"><i></i></div>
+    <div class="boot-scene boot-scene-detect active" id="bootScene1">
+      <div class="boot-sigil"><i></i><i></i><i></i><i></i></div>
+      <div class="boot-kicker">检测到该设备</div>
+      <div class="boot-os-caption">操作系统为</div>
+      <div class="boot-os" id="bootOs">正在识别…</div>
+      <div class="boot-entering" id="bootEntering">正在进入</div>
+    </div>
+    <div class="boot-scene boot-scene-welcome" id="bootScene2">
+      <div class="boot-kicker">系统已就绪</div>
+      <div class="boot-welcome">欢迎使用</div>
+      <div class="boot-brand-name">FileScope</div>
+      <div class="boot-bar"><i></i></div>
+    </div>
     <div class="boot-log" id="bootLog">[00.00] 正在启动</div>
   </div>
   <div class="boot-skip">单击跳过</div>
@@ -32,7 +41,15 @@
 <header class="topbar">
   <div class="brand">
     <div class="logo" aria-hidden="true">
-      <svg viewBox="0 0 64 64"><rect x="6" y="8" width="26" height="20" rx="5" fill="#dffcff"/><rect x="35" y="8" width="23" height="32" rx="5" fill="#5ff3ff"/><rect x="6" y="31" width="26" height="25" rx="5" fill="#8a99a8"/><rect x="35" y="43" width="23" height="13" rx="5" fill="#ffffff"/></svg>
+      <svg viewBox="0 0 64 64">
+        <path d="M32 6.5 53.5 19v26L32 57.5 10.5 45V19Z" fill="none" stroke="#5ff3ff" stroke-width="2.2"/>
+        <path d="M32 11.5 48.5 21v22L32 52.5 15.5 43V21Z" fill="none" stroke="#8bffc0" stroke-width="1" opacity=".55"/>
+        <path d="M23 18h20v6H29v6h10v6H29v10h-6Z" fill="#eafcff"/>
+        <rect x="23" y="30" width="16" height="6" fill="#8bffc0"/>
+        <path d="M13 42 50 21" stroke="#c9a7ff" stroke-width="1" opacity=".35"/>
+        <circle cx="46" cy="44" r="2" fill="#ffb02e"/>
+        <path d="M6 16V6h10M48 6h10v10M58 48v10H48M16 58H6V48" fill="none" stroke="#5ff3ff" stroke-width="1.2" opacity=".65"/>
+      </svg>
     </div>
     <div class="brand-text">
       <h1>FileScope<span class="ver">磁盘文件实时监控</span><button class="ai-badge" id="aiBadge" type="button" title="AI 辅助开发 · 实验性项目 · 点击查看注意事项">AI 辅助 · 实验性</button></h1>
@@ -41,21 +58,21 @@
   </div>
 
   <div class="headline">
-    <div class="stat" data-tip="这里显示 FileScope 已经统计到的文件一共有多大。1 GB 等于 1024 MB。">
+    <div class="stat" data-tip="这里显示 FileScope 已经统计到的文件总大小。1 GB 等于 1024 MB。">
       <span class="stat-value" id="statTotal">—</span>
-      <span class="stat-label">已索引总大小</span>
+      <span class="stat-label">已索引大小</span>
     </div>
     <div class="stat" data-tip="这里显示一共统计到多少个文件。">
       <span class="stat-value" id="statFiles">—</span>
-      <span class="stat-label">文件数量</span>
+      <span class="stat-label">文件数</span>
     </div>
     <div class="stat" data-tip="这里显示一共统计到多少个文件夹。">
       <span class="stat-value" id="statDirs">—</span>
-      <span class="stat-label">文件夹</span>
+      <span class="stat-label">文件夹数</span>
     </div>
     <div class="stat" data-tip="这里显示这次统计了几个本地磁盘，不包含外部 U 盘。">
       <span class="stat-value" id="statDrives">—</span>
-      <span class="stat-label">磁盘</span>
+      <span class="stat-label">本地磁盘</span>
     </div>
     <div class="stat" data-tip="这里显示现在插着几个外部 U 盘。">
       <span class="stat-value" id="statUsb">—</span>
@@ -88,33 +105,33 @@
   </div>
   <div class="mini-grid">
     <div class="mini-block mini-total">
-      <span class="mini-label">已索引总大小</span>
+      <span class="mini-label">已索引大小</span>
       <b class="mini-big" id="miniTotal">—</b>
       <small><span id="miniFiles">—</span> 个文件</small>
     </div>
     <div class="mini-block">
-      <span class="mini-label">磁盘 / 外部 U 盘</span>
+      <span class="mini-label">本地磁盘 / U 盘</span>
       <b id="miniDrives">—</b>
       <small><span id="miniUsb">0</span> 个外部 U 盘</small>
     </div>
     <div class="mini-block">
-      <span class="mini-label">网络</span>
+      <span class="mini-label">网络吞吐</span>
       <b class="mini-net">↓ <span id="miniNetDown">—</span></b>
       <small>↑ <span id="miniNetUp">—</span></small>
     </div>
     <div class="mini-block">
-      <span class="mini-label">系统内存</span>
+      <span class="mini-label">系统运行内存</span>
       <b id="miniMem">—</b>
       <div class="mini-bar"><i id="miniMemBar"></i></div>
       <small id="miniMemSub">—</small>
     </div>
     <div class="mini-block mini-proc">
-      <span class="mini-label">内存最高程序</span>
+      <span class="mini-label">占用运行内存最多</span>
       <b id="miniProc">—</b>
       <small id="miniProcSub">—</small>
     </div>
     <div class="mini-block mini-usb">
-      <span class="mini-label">外部 U 盘</span>
+      <span class="mini-label">外部 U 盘状态</span>
       <b id="miniUsbInfo">未连接</b>
       <small id="miniUsbSub">插入后自动识别</small>
     </div>
@@ -132,33 +149,33 @@
 
 <section class="telemetry" id="telemetry">
   <div class="telemetry-card net-card">
-    <div class="tc-head"><span>网络</span><span class="tc-note" id="netNote">实时</span></div>
+    <div class="tc-head"><span>网络吞吐</span><span class="tc-note" id="netNote">实时吞吐</span></div>
     <div class="net-speeds">
       <div><span class="net-arrow">↓</span><b id="netDown">—</b><small>下载</small></div>
       <div><span class="net-arrow">↑</span><b id="netUp">—</b><small>上传</small></div>
     </div>
     <canvas id="netSpark" height="30"></canvas>
   </div>
-  <div class="telemetry-card">
-    <div class="tc-head"><span>软件内存</span><span class="tc-note">本机</span></div>
+  <div class="telemetry-card" id="appMemCard">
+    <div class="tc-head"><span>本软件内存</span><span class="tc-note" id="appMemLimit">上限 —</span></div>
     <div class="tc-value" id="appMem">—</div>
-    <div class="tc-sub" id="appMemSub">后端 + 界面</div>
+    <div class="tc-sub" id="appMemSub">后台 + 界面</div>
     <div class="mini-bar"><i id="appMemBar"></i></div>
   </div>
   <div class="telemetry-card">
-    <div class="tc-head"><span>系统内存</span><span class="tc-note" id="ramPct">—</span></div>
+    <div class="tc-head"><span>系统运行内存</span><span class="tc-note" id="ramPct">—</span></div>
     <div class="tc-value" id="sysMem">—</div>
     <div class="tc-sub" id="sysMemSub">—</div>
     <div class="mini-bar"><i id="sysMemBar"></i></div>
   </div>
-  <div class="telemetry-card proc-card" id="procCard" title="点击查看完整程序监控">
-    <div class="tc-head"><span>程序</span><span class="tc-note" id="procCount">—</span></div>
+  <div class="telemetry-card proc-card" id="procCard" title="点击查看完整的运行内存排行">
+    <div class="tc-head"><span>占用运行内存最多的软件</span><span class="tc-note" id="procCount">—</span></div>
     <div class="tc-value" id="procTop">—</div>
-    <div class="tc-sub" id="procTopSub">最高内存进程</div>
+    <div class="tc-sub" id="procTopSub">运行内存占用最多</div>
     <div class="tc-foot" id="procAlertMini">—</div>
   </div>
   <div class="telemetry-card usb-telemetry-card" id="usbTelemetry" title="点击查看 U 盘文件">
-    <div class="tc-head"><span>外部 U 盘</span><span class="tc-note" id="usbNote">未检测到</span></div>
+    <div class="tc-head"><span>外部 U 盘状态</span><span class="tc-note" id="usbNote">未检测到</span></div>
     <div class="tc-value" id="usbLetter">—</div>
     <div class="tc-sub" id="usbSpeedMini">插入后自动识别</div>
     <div class="tc-foot" id="usbRiskMini">—</div>
@@ -175,7 +192,7 @@
   <aside class="sidebar">
     <section class="panel">
       <div class="panel-head">
-        <h2>磁盘</h2>
+        <h2>本地磁盘</h2>
         <span class="panel-note" id="driveNote">—</span>
       </div>
       <div class="drive-list" id="driveList"></div>
@@ -206,15 +223,10 @@
     <div class="toolbar">
       <nav class="breadcrumb" id="breadcrumb" aria-label="路径"></nav>
       <div class="scope-tabs" id="scopeTabs">
-        <button type="button" data-scope="local" class="active">磁盘</button>
+        <button type="button" data-scope="local" class="active">本地磁盘</button>
         <button type="button" data-scope="usb">外部 U 盘</button>
       </div>
       <div class="tools">
-        <div class="search">
-          <svg class="search-icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M16.5 16.5 21 21" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-          <input id="search" type="search" placeholder="搜索文件夹 / 大文件…" autocomplete="off" spellcheck="false">
-          <div class="search-results hidden" id="searchResults"></div>
-        </div>
         <button class="btn" id="btnTypes" type="button" title="按扩展名统计文件大小">
           <svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 9 9h-9z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M14 3.2A9 9 0 0 1 20.8 10H14z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
           文件类型
@@ -235,6 +247,17 @@
           <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.11-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1.11 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87V9a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>
         </button>
       </div>
+    </div>
+
+    <div class="global-search" id="globalSearch">
+      <span class="global-search-label">文件搜索</span>
+      <div class="search">
+        <svg class="search-icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M16.5 16.5 21 21" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        <input id="search" type="search" placeholder="搜索文件 / 文件夹 / 路径…" title="按 Ctrl+F 快速搜索" autocomplete="off" spellcheck="false">
+        <span class="search-key">Ctrl+F</span>
+        <div class="search-results hidden" id="searchResults"></div>
+      </div>
+      <span class="global-search-hint">输入名称即可搜索 · 结果点击直接进入</span>
     </div>
 
     <div class="viz-card">
@@ -266,7 +289,7 @@
         <div class="three-canvas" id="threeCanvas"></div>
         <div class="three-labels" id="threeLabels"></div>
         <div class="three-hud">
-          <span class="three-hint">拖拽旋转 · 滚轮缩放 · 点击下钻</span>
+          <span class="three-hint">拖拽旋转 · 滚轮缩放 · 右键定位 · 点击下钻</span>
           <div class="three-actions">
             <button type="button" class="chip active" id="threeAuto">自动</button>
             <button type="button" class="chip" id="threeReset">复位</button>
@@ -278,7 +301,7 @@
         <canvas id="neuralCanvas"></canvas>
         <div class="neural-hud">
           <span class="neural-parent" id="neuralParent">—</span>
-          <span class="neural-hint">星图 · 拖拽旋转 · 滚轮缩放 · 悬停查看文件</span>
+          <span class="neural-hint">星图 · 拖拽旋转 · 滚轮缩放 · 右键定位 · 悬停查看文件</span>
           <div class="star-actions">
             <button type="button" class="chip active" id="starAuto">自动</button>
             <button type="button" class="chip" id="starReset">复位</button>
@@ -322,7 +345,7 @@
 
     <section class="panel process-panel" id="processPanel">
       <div class="panel-head">
-        <h2>运行中的软件</h2>
+        <h2>占用运行内存最多的软件</h2>
         <span class="panel-note" id="procPanelNote">按内存排序 · 2 秒刷新</span>
       </div>
       <div class="proc-head">
@@ -404,14 +427,13 @@
         <li><b>数据在本机：</b>扫描结果只保存在本机，不上传服务器；本地服务只监听 127.0.0.1。</li>
         <li><b>风险自担：</b>请先备份重要文件；因使用本软件造成的数据丢失或其他损失，由使用者自行承担。</li>
       </ul>
-      <p class="ai-notice-foot">完整说明见程序目录下的 README.md、AI_DISCLOSURE.md。<br>版本 1.5.0 · 2026-12</p>
+      <p class="ai-notice-foot">完整说明见程序目录下的 README.md、AI_DISCLOSURE.md。<br>版本 1.5.1 · 2026-12</p>
     </div>
   </div>
 </div>
 
 <div class="hint-tip hidden" id="hintTip"></div>
 
-<script src="/vendor/three.min.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

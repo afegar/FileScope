@@ -1,4 +1,4 @@
-# 把 FileScope 上传到 GitHub（给不懂编程的人）
+# 把 FileScope 上传到 GitHub（给电脑小白）
 
 > **已经帮你准备好一个干净的源码文件夹：**
 > `D:\应用\FileScope-GitHub-Source`
@@ -74,9 +74,11 @@ build/chrome-test*/
 源码上传完后：
 
 1. 仓库右侧点 `Releases` → `Create a new release`。
-2. Tag：`v1.5.0`。
-3. Title：`FileScope 1.5.0`。
-4. 上传附件：`FileScope.exe`。
+2. Tag：`v1.5.1`。
+3. Title：`FileScope 1.5.1`。
+4. 上传附件：
+   - `FileScope.exe`（最新版主程序）
+   - `更新到最新版.cmd`（旧版本用户直接更新）
 5. 说明里写：
    - Windows 10/11 64 位
    - 需要 WebView2 Runtime

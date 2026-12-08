@@ -51,6 +51,11 @@ const state = {
     hoverT: null,
     hoverIndex: -1,
   },
+  platform: 'win32',
+  osName: '',
+  viewRequest: 0,
+  lastRevealPath: '',
+  lastRevealAt: 0,
 };
 
 const chart = {
@@ -198,6 +203,14 @@ function bindUI() {
   $('#btnMiniRestore').addEventListener('click', () => setMiniMode(false));
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && document.body.classList.contains('mini-mode')) setMiniMode(false);
+    if ((e.ctrlKey || e.metaKey) && String(e.key).toLowerCase() === 'f') {
+      e.preventDefault();
+      const box = $('#search');
+      if (box) {
+        box.focus();
+        box.select();
+      }
+    }
     if (e.ctrlKey && (e.key === 'm' || e.key === 'M')) {
       e.preventDefault();
       setMiniMode(!document.body.classList.contains('mini-mode'));
@@ -245,6 +258,26 @@ function bindUI() {
     clearTimeout(state.fileDetailTimer);
     openPath(tr.dataset.path);
   });
+
+  $('#tableBody').addEventListener('contextmenu', (e) => {
+    const tr = e.target.closest('tr');
+    if (!tr || !tr.dataset.path) return;
+    e.preventDefault();
+    revealPath(tr.dataset.path);
+  });
+
+  const bindReveal = (selector, getItem) => {
+    const el = $(selector);
+    if (!el) return;
+    el.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      const item = getItem();
+      if (item && !item.isOther && item.path) revealPath(item.path);
+    });
+  };
+  bindReveal('#canvasWrap', () => chart.hover && chart.hover.item);
+  bindReveal('#threeWrap', () => three.hover && three.hover.userData && three.hover.userData.item);
+  bindReveal('#neuralWrap', () => neural.hover && neural.hover.item);
 
   $$('.file-table th.sortable').forEach((th) => {
     th.addEventListener('click', () => setSort(th.dataset.sort));
@@ -497,6 +530,7 @@ function renderMini() {
 function applyStatus(s) {
   if (!s || !Array.isArray(s.drives)) return;
   state.status = s;
+  if (s.platform) state.platform = s.platform;
 
   $('#statTotal').textContent = fmtBytes(s.totals.bytes);
   $('#statFiles').textContent = fmtNum(s.totals.files);
@@ -517,7 +551,7 @@ function applyStatus(s) {
   } else {
     const allWatching = s.drives.every((d) => d.watchState === 'on' || d.state === 'skipped');
     if (allWatching) {
-      setLive('on', '实时监控中', `${s.drives.length} 个磁盘 · ${fmtNum(s.totals.files)} 个文件`);
+      setLive('on', '实时监控中', `${s.drives.length} 个磁盘/U 盘 · ${fmtNum(s.totals.files)} 个文件`);
     } else {
       setLive('off', '部分磁盘未监听', '文件变化可能无法实时更新');
     }
@@ -1054,6 +1088,10 @@ function updateUsb3D(d) {
     return;
   }
   box.classList.remove('hidden');
+  if (!window.THREE) {
+    loadThree().then(() => updateUsb3D(d)).catch(() => {});
+    return;
+  }
   if (!ensureUsb3D()) return;
   const label = $('#usbModelLabel');
   if (label) label.textContent = `${d.letter} ${d.volumeName || 'U盘'}`;
@@ -1096,6 +1134,9 @@ async function loadDir(p, opts = {}) {
   const scope = opts.scope || state.scope || 'local';
   if (!p) {
     state.scope = scope;
+    updateScopeTabs();
+  } else if (p.startsWith('/')) {
+    state.scope = 'local';
     updateScopeTabs();
   } else if (state.status) {
     const letter = String(p).slice(0, 2).toUpperCase();
@@ -1147,7 +1188,7 @@ function updateHeadings() {
   const L = state.listing;
   if (!L) return;
   const usbScope = L.overview ? (L.overviewScope === 'usb' || state.scope === 'usb') : state.scope === 'usb';
-  const baseTitle = L.overview ? (usbScope ? '外部 U 盘总览' : '磁盘总览') : L.path;
+  const baseTitle = L.overview ? (usbScope ? '外部 U 盘总览' : '本地磁盘总览') : L.path;
   const title = state.viewNeural ? `星图 · ${baseTitle}` : baseTitle;
   $('#vizTitle').textContent = title;
   $('#tableTitle').textContent = baseTitle;
@@ -1165,7 +1206,7 @@ function updateHeadings() {
   $('#tableSub').textContent = L.overview
     ? (usbScope
         ? `${fmtBytes(L.size)} · ${fmtNum(L.files)} 个文件 · 点击 U 盘进入，查看所有文件`
-        : `${fmtBytes(L.size)} · ${fmtNum(L.files)} 个文件 · 点击磁盘进入`)
+        : `${fmtBytes(L.size)} · ${fmtNum(L.files)} 个文件 · 点击本地磁盘进入`)
     : `${fmtBytes(L.size)} · ${fmtNum(L.files)} 个文件 · ${fmtNum(L.totalChildren)} 个项目${extra}`;
 
   $('#tableFoot').textContent = L.overview
@@ -1175,30 +1216,40 @@ function updateHeadings() {
     : `当前目录 ${fmtNum(L.totalChildren)} 个项目 · 合计 ${fmtBytes(L.size)} · ${fmtNum(L.files)} 个文件`;
 
   $('#tableHint').textContent = L.overview
-    ? (usbScope ? '点击 U 盘进入，查看 U 盘里的所有文件' : '点击磁盘卡片进入')
-    : '单击查看详情 · 双击文件直接打开';
+    ? (usbScope ? '点击 U 盘进入，查看 U 盘里的所有文件' : '点击本地磁盘卡片进入')
+    : '单击查看详情 · 双击打开 · 右键定位';
 }
 
 function renderBreadcrumb() {
   const bc = $('#breadcrumb');
   const L = state.listing;
+  const localLabel = state.platform === 'linux' ? '文件系统' : '本地磁盘';
   if (!L || L.overview) {
-    bc.innerHTML = `<button class="root-btn current" data-path="">${state.scope === 'usb' ? '外部 U 盘' : '磁盘'}</button>`;
+    bc.innerHTML = `<button class="root-btn current" data-path="">${state.scope === 'usb' ? '外部 U 盘' : localLabel}</button>`;
     return;
   }
   const p = L.path;
-  const items = [{ label: state.scope === 'usb' ? '外部 U 盘' : '磁盘', path: '' }];
-  const root = p.slice(0, 3);
-  items.push({ label: p.slice(0, 2), path: root });
-  let acc = root;
-  const rest = p.slice(3).split('\\').filter(Boolean);
-  for (const seg of rest) {
-    acc = acc.endsWith('\\') ? acc + seg : acc + '\\' + seg;
-    items.push({ label: seg, path: acc });
+  const items = [{ label: state.scope === 'usb' ? '外部 U 盘' : localLabel, path: '' }];
+  if (p.startsWith('/')) {
+    let acc = '';
+    for (const seg of p.split('/').filter(Boolean)) {
+      acc += '/' + seg;
+      items.push({ label: seg, path: acc });
+    }
+  } else {
+    const root = p.slice(0, 3);
+    items.push({ label: p.slice(0, 2), path: root });
+    let acc = root;
+    const rest = p.slice(3).split('\\').filter(Boolean);
+    for (const seg of rest) {
+      acc = acc.endsWith('\\') ? acc + seg : acc + '\\' + seg;
+      items.push({ label: seg, path: acc });
+    }
   }
   bc.innerHTML = items.map((it, i) => {
     const cur = i === items.length - 1;
-    return `${i ? '<span class="sep">›</span>' : ''}<button class="${cur ? 'current' : ''} ${i === 0 ? 'root-btn' : ''}" data-path="${esc(it.path)}" title="${esc(it.path || (state.scope === 'usb' ? '外部 U 盘总览' : '磁盘总览'))}">${esc(it.label)}</button>`;
+    const title = it.path || (state.scope === 'usb' ? '外部 U 盘总览' : `${localLabel}总览`);
+    return `${i ? '<span class="sep">›</span>' : ''}<button class="${cur ? 'current' : ''} ${i === 0 ? 'root-btn' : ''}" data-path="${esc(it.path)}" title="${esc(title)}">${esc(it.label)}</button>`;
   }).join('');
 }
 
@@ -1276,6 +1327,16 @@ function setupChart() {
     if (item.isOther) return;
     if (item.isDir || item.isDrive) loadDir(item.path);
     else openFileDetail(item);
+  });
+
+  canvas.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    const rect = canvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const hit = chart.rects.find((r) => x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) || null;
+    const item = hit ? hit.item : chart.hover && chart.hover.item;
+    if (item && !item.isOther && item.path) revealPath(item.path);
   });
 
   canvas.addEventListener('wheel', (e) => {
@@ -2395,10 +2456,89 @@ function openPath(path) {
     .catch((err) => toast('无法打开：' + err.message));
 }
 
+function revealPath(path) {
+  if (!path) return;
+  const now = Date.now();
+  if (state.lastRevealPath === path && now - (state.lastRevealAt || 0) < 900) return;
+  state.lastRevealPath = path;
+  state.lastRevealAt = now;
+  toast('正在打开文件所在位置…');
+  fetch('/api/reveal?path=' + encodeURIComponent(path))
+    .then(async (r) => {
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(data.error || '无法定位');
+      toast('已打开所在文件夹');
+    })
+    .catch((err) => toast('无法打开所在位置：' + err.message));
+}
+
+// 原生 WebView2 会把这个函数作为右键定位的兜底入口。
+window.__fileScopeRevealAt = function (x, y) {
+  try {
+    const el = document.elementFromPoint(x, y);
+    const row = el && el.closest && el.closest('tr[data-path]');
+    if (row && row.dataset.path) {
+      revealPath(row.dataset.path);
+      return row.dataset.path;
+    }
+
+    const canvasWrap = $('#canvasWrap');
+    if (canvasWrap && !canvasWrap.classList.contains('hidden')) {
+      const canvas = $('#treemap');
+      const rect = canvas.getBoundingClientRect();
+      const cx = x - rect.left;
+      const cy = y - rect.top;
+      const hit = chart.rects.find((r) => cx >= r.x && cx <= r.x + r.w && cy >= r.y && cy <= r.y + r.h);
+      if (hit && hit.item && hit.item.path) {
+        revealPath(hit.item.path);
+        return hit.item.path;
+      }
+    }
+
+    const threeWrap = $('#threeWrap');
+    if (threeWrap && !threeWrap.classList.contains('hidden') && three.ready) {
+      const hit = pick3D({ clientX: x, clientY: y });
+      const item = hit && hit.userData && hit.userData.item;
+      if (item && item.path) {
+        revealPath(item.path);
+        return item.path;
+      }
+    }
+
+    const neuralWrap = $('#neuralWrap');
+    if (neuralWrap && !neuralWrap.classList.contains('hidden')) {
+      const canvas = $('#neuralCanvas');
+      const rect = canvas.getBoundingClientRect();
+      const nx = (x - rect.left) * (neural.width / (rect.width || 1));
+      const ny = (y - rect.top) * (neural.height / (rect.height || 1));
+      let best = null;
+      let bestDist = Infinity;
+      for (const node of neural.nodes) {
+        const d = Math.hypot(nx - node.cx, ny - node.cy);
+        if (d < (node.rScreen || node.r) + 10 && d < bestDist) {
+          best = node;
+          bestDist = d;
+        }
+      }
+      if (best && best.item && best.item.path) {
+        revealPath(best.item.path);
+        return best.item.path;
+      }
+    }
+  } catch {}
+  return '';
+};
+
 function openFileDetail(item) {
   const color = driveColor(item.drive);
   const exact = fmtNum(item.size);
-  const dirPath = item.path.replace(/\\[^\\]+$/, '') || item.drive + '\\';
+  let dirPath;
+  if (item.path.startsWith('/')) {
+    const idx = item.path.lastIndexOf('/');
+    dirPath = idx <= 0 ? '/' : item.path.slice(0, idx);
+  } else {
+    dirPath = item.path.replace(/\\[^\\]+$/, '') || item.drive + '\\';
+  }
   openModal(item.name, '文件详情', `
     <div class="detail-grid">
       <div class="detail-size" style="grid-column:1/-1">${fmtBytes(item.size)}<div class="detail-exact">${exact} 字节</div></div>
@@ -2550,7 +2690,7 @@ function renderNetwork(net) {
       `1 MB 等于 1024 KB，1 KB 等于 1024 B。`;
   }
   if (note) {
-    note.textContent = net.error ? '不可用' : '实时';
+    note.textContent = net.error ? '不可用' : '实时吞吐';
     note.title = net.error || `累计 ↓ ${fmtBytes(net.totalDown)} · ↑ ${fmtBytes(net.totalUp)}`;
   }
   state.netHistory = Array.isArray(net.history) ? net.history : [];
@@ -2635,6 +2775,7 @@ function renderMemory(mem) {
   const jsHeap = performance.memory && performance.memory.usedJSHeapSize ? performance.memory.usedJSHeapSize : 0;
   const group = Number(mem.appProcesses) || 0;
   const appTotal = Math.max(group, (mem.rss || 0) + jsHeap);
+  const appLimit = Number(mem.appLimit) || 0;
   const sys = mem.system || { total: 0, used: 0, free: 0 };
   const total = sys.total || 1;
   const used = sys.used || 0;
@@ -2644,22 +2785,35 @@ function renderMemory(mem) {
   if (appEl) {
     appEl.textContent = fmtBytes(appTotal);
     appEl.dataset.tip =
-      `软件内存：FileScope 现在一共用了多少内存，包含后台和界面。\n` +
-      `当前一共 ${fmtBytes(appTotal)}；后台大约 ${fmtBytes(mem.rss)}，界面大约 ${fmtBytes(jsHeap)}。\n` +
-      `1 GB 等于 1024 MB。`;
+      `本软件内存：FileScope 现在一共用了多少内存，包含后台和界面。\n` +
+      `当前 ${fmtBytes(appTotal)}，软上限 ${appLimit ? fmtBytes(appLimit) : '未设置'}。\n` +
+      `超过软上限时会自动清理目录缓存和部分历史记录，不会强制结束程序。`;
   }
   const appSub = $('#appMemSub');
-  if (appSub) appSub.textContent = group
-    ? `总共 ${fmtBytes(group)} · 后台 ${fmtBytes(mem.rss)}`
+  if (appSub) appSub.textContent = appLimit
+    ? `上限 ${fmtBytes(appLimit)} · 后台 ${fmtBytes(mem.rss)}`
     : `后台 ${fmtBytes(mem.rss)} · 界面 ${fmtBytes(jsHeap)}`;
   const appBar = $('#appMemBar');
-  if (appBar) appBar.style.width = Math.min(100, (appTotal / total) * 100) + '%';
+  if (appBar) {
+    appBar.style.width = appLimit
+      ? Math.min(100, (appTotal / appLimit) * 100) + '%'
+      : Math.min(100, (appTotal / total) * 100) + '%';
+  }
+  const limitEl = $('#appMemLimit');
+  if (limitEl) {
+    limitEl.textContent = appLimit ? `上限 ${fmtBytes(appLimit)}` : '上限 —';
+    limitEl.title = appLimit
+      ? `本软件内存软上限：${fmtBytes(appLimit)}。超过后会清理部分缓存，不会强制结束程序。`
+      : '';
+  }
+  const appCard = $('#appMemCard');
+  if (appCard) appCard.classList.toggle('over-limit', !!appLimit && (appTotal > appLimit || !!mem.overLimit));
 
   const sysEl = $('#sysMem');
   if (sysEl) {
     sysEl.textContent = fmtBytes(used);
     sysEl.dataset.tip =
-      `系统内存：电脑现在用了多少内存，总共多少，还剩多少。\n` +
+      `系统运行内存：电脑现在运行中的程序一共用了多少内存，总共多少，还剩多少。\n` +
       `当前已用 ${fmtBytes(used)}，总共 ${fmtBytes(total)}，还可以用 ${fmtBytes(sys.free)}。`;
   }
   const sysSub = $('#sysMemSub');
@@ -2669,7 +2823,7 @@ function renderMemory(mem) {
   const ramPct = $('#ramPct');
   if (ramPct) {
     ramPct.textContent = pct.toFixed(1) + '%';
-    ramPct.dataset.tip = `电脑内存已经用了 ${pct.toFixed(1)}%。`;
+    ramPct.dataset.tip = `电脑运行内存已经用了 ${pct.toFixed(1)}%。`;
   }
   renderMini();
 }
@@ -2900,6 +3054,23 @@ const SoundFX = {
   },
 };
 
+async function fetchSystemInfo() {
+  try {
+    const res = await fetch('/api/system', { cache: 'no-store' });
+    if (!res.ok) throw new Error('system info failed');
+    const data = await res.json();
+    if (data.platform) state.platform = data.platform;
+    if (data.osName) state.osName = data.osName;
+    return data.osName || '';
+  } catch {
+    const ua = navigator.userAgent || '';
+    state.platform = /Windows/i.test(ua) ? 'win32' : /Linux/i.test(ua) ? 'linux' : state.platform;
+    const name = /Windows/i.test(ua) ? 'Windows' : /Linux/i.test(ua) ? 'Linux' : '当前系统';
+    state.osName = name;
+    return name;
+  }
+}
+
 function runBoot() {
   const el = $('#bootScreen');
   if (!el) return;
@@ -2907,31 +3078,84 @@ function runBoot() {
     el.remove();
     return;
   }
-  SoundFX.boot();
-  const stopParticles = startBootParticles();
+  const scene1 = $('#bootScene1');
+  const scene2 = $('#bootScene2');
+  const osEl = $('#bootOs');
   const log = $('#bootLog');
+  let finished = false;
+  let timers = [];
+  const stopParticles = startBootParticles();
+  SoundFX.boot();
+
+  const systemPromise = fetchSystemInfo().then((name) => {
+    if (osEl && name) osEl.textContent = name;
+    if (log && name) log.textContent = `[00.02] 检测到 ${name}`;
+    return name;
+  });
+
   const lines = [
-    '[00.01] 正在读取磁盘',
-    '[00.04] 正在整理文件',
-    '[00.08] 实时监控已开启',
-    '[00.12] 界面准备完成',
-    '[00.16] 可以使用了',
+    '[00.04] 正在读取系统信息',
+    '[00.08] 正在读取磁盘',
+    '[00.14] 正在整理文件',
+    '[00.20] 实时监控已开启',
   ];
   let i = 0;
-  const timer = setInterval(() => {
+  const logTimer = setInterval(() => {
     if (i < lines.length && log) log.textContent = lines[i++];
-  }, 260);
+  }, 280);
+  timers.push(logTimer);
+
   const done = () => {
-    clearInterval(timer);
+    if (finished) return;
+    finished = true;
+    timers.forEach((t) => clearInterval(t));
     if (stopParticles) stopParticles();
     el.classList.add('done');
     setTimeout(() => el.remove(), 600);
   };
+
+  timers.push(setTimeout(() => {
+    if (finished) return;
+    if (scene1) {
+      scene1.classList.add('leaving');
+      scene1.classList.remove('active');
+    }
+  }, 1000));
+
+  timers.push(setTimeout(() => {
+    if (finished) return;
+    if (scene1) scene1.style.display = 'none';
+    if (scene2) scene2.classList.add('active');
+    if (log) log.textContent = '[00.20] 系统已就绪';
+  }, 1400));
+
+  timers.push(setTimeout(() => {
+    if (!finished) done();
+  }, 2000));
+
   el.addEventListener('click', done, { once: true });
-  setTimeout(done, 1600);
+  systemPromise.catch(() => {});
 }
 
 /* ------------------------------ 3D 视图 ------------------------------ */
+
+let threeLoaderPromise = null;
+function loadThree() {
+  if (window.THREE) return Promise.resolve(window.THREE);
+  if (threeLoaderPromise) return threeLoaderPromise;
+  threeLoaderPromise = new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = '/vendor/three.min.js';
+    script.async = true;
+    script.onload = () => resolve(window.THREE);
+    script.onerror = () => {
+      threeLoaderPromise = null;
+      reject(new Error('3D 引擎加载失败'));
+    };
+    document.head.appendChild(script);
+  });
+  return threeLoaderPromise;
+}
 
 const three = {
   ready: false,
@@ -3293,6 +3517,14 @@ function bind3DEvents(canvas) {
     else openFileDetail(item);
   });
 
+  canvas.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    const hit = pick3D(e);
+    if (hit) set3DHover(hit, e);
+    const item = (hit && hit.userData.item) || (three.hover && three.hover.userData.item);
+    if (item && !item.isOther && item.path) revealPath(item.path);
+  });
+
   canvas.addEventListener('dblclick', () => {
     if (!three.hover) return;
     const item = three.hover.userData.item;
@@ -3399,13 +3631,19 @@ function schedule3D() {
   three.timer = setTimeout(() => build3D(false), wait);
 }
 
-function setViewMode(mode) {
+async function setViewMode(mode) {
   const use3d = mode === '3d';
   const useNeural = mode === 'neural';
+  const request = ++state.viewRequest;
   if (use3d && !window.THREE) {
-    toast('3D 引擎未加载，已切回 2D');
-    return;
+    try {
+      await loadThree();
+    } catch {
+      toast('3D 引擎加载失败，已保留 2D');
+      return;
+    }
   }
+  if (request !== state.viewRequest) return;
   if (use3d && !ensure3D()) {
     return;
   }
@@ -3598,6 +3836,24 @@ function setupNeural() {
     },
     { passive: false }
   );
+
+  canvas.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    const rect = canvas.getBoundingClientRect();
+    const x = (e.clientX - rect.left) * (neural.width / (rect.width || 1));
+    const y = (e.clientY - rect.top) * (neural.height / (rect.height || 1));
+    let best = null;
+    let bestDist = Infinity;
+    for (const node of neural.nodes) {
+      const d = Math.hypot(x - node.cx, y - node.cy);
+      if (d < (node.rScreen || node.r) + 10 && d < bestDist) {
+        best = node;
+        bestDist = d;
+      }
+    }
+    const item = (best && best.item) || (neural.hover && neural.hover.item);
+    if (item && !item.isOther && item.path) revealPath(item.path);
+  });
 
   canvas.addEventListener('click', () => {
     if (neural.suppressClick) {
@@ -3819,7 +4075,7 @@ function buildNeural(force) {
   }
 
   const maxVal = Math.max(...items.map((i) => i.size || 0), 1);
-  const parentName = L.overview ? (state.scope === 'usb' ? '外部 U 盘' : '磁盘总览') : L.name || L.path;
+  const parentName = L.overview ? (state.scope === 'usb' ? '外部 U 盘总览' : '本地磁盘总览') : L.name || L.path;
   neural.parentName = parentName;
   neural.nodes = items.map((item, i) => {
     const isDir = !!(item.isDir || item.isDrive);
