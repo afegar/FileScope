@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 $dir = $env:FILE_SCOPE_UPDATE_DIR
@@ -37,15 +37,34 @@ try {
 
     Write-Step '[2/5] 正在下载最新版 FileScope.exe...'
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    $url = 'https://github.com/afegar/FileScope/releases/latest/download/FileScope.exe'
     $tmp = Join-Path $env:TEMP 'FileScope-latest.exe'
     Remove-Item $tmp -Force -ErrorAction SilentlyContinue
-    Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing -TimeoutSec 180
-    $size = (Get-Item $tmp).Length
-    if ($size -lt 20MB) {
-        throw "下载文件不完整（$size 字节），已取消更新。"
+    $urls = @(
+        'https://api.github.com/repos/afegar/FileScope/contents/FileScope.exe',
+        'https://raw.githubusercontent.com/afegar/FileScope/main/FileScope.exe',
+        'https://github.com/afegar/FileScope/releases/latest/download/FileScope.exe'
+    )
+    $downloaded = $false
+    foreach ($url in $urls) {
+        try {
+            Write-Step ("      尝试：" + $url)
+            Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing -TimeoutSec 180 -Headers @{
+                'Accept' = 'application/vnd.github.raw'
+                'User-Agent' = 'FileScope-Updater'
+            }
+            $size = (Get-Item $tmp).Length
+            if ($size -ge 20MB) {
+                $downloaded = $true
+                Write-Step ("      下载完成：" + [math]::Round($size / 1MB, 1) + " MB")
+                break
+            }
+        } catch {
+            Write-Step ("      这个地址不可用，换下一个。")
+        }
     }
-    Write-Step ("      下载完成：" + [math]::Round($size / 1MB, 1) + " MB")
+    if (-not $downloaded) {
+        throw '所有下载地址都不可用。请检查网络后重试。'
+    }
 
     Write-Step '[3/5] 正在备份旧版并替换...'
     Copy-Item $exe "$exe.bak" -Force

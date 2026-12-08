@@ -2,6 +2,8 @@
 /Data/
 /runtime/
 /FileScope.exe
+# 新版更新脚本需要从仓库下载这个 exe，因此保留它
+!/FileScope.exe
 /build/app.zip
 /build/node.zip
 /build/stage/
