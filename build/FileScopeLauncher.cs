@@ -15,14 +15,14 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("磁盘文件实时监控")]
 [assembly: AssemblyProduct("FileScope")]
 [assembly: AssemblyCompany("FileScope")]
-[assembly: AssemblyVersion("1.5.1.0")]
-[assembly: AssemblyFileVersion("1.5.1.0")]
+[assembly: AssemblyVersion("1.5.2.0")]
+[assembly: AssemblyFileVersion("1.5.2.0")]
 
 namespace FileScopeLauncher
 {
     internal static class Program
     {
-        private const string VersionText = "1.5.1";
+        private const string VersionText = "1.5.2";
         private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string RunName = "FileScope";
 

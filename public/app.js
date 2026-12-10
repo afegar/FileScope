@@ -2786,12 +2786,12 @@ function renderMemory(mem) {
     appEl.textContent = fmtBytes(appTotal);
     appEl.dataset.tip =
       `本软件内存：FileScope 现在一共用了多少内存，包含后台和界面。\n` +
-      `当前 ${fmtBytes(appTotal)}，软上限 ${appLimit ? fmtBytes(appLimit) : '未设置'}。\n` +
-      `超过软上限时会自动清理目录缓存和部分历史记录，不会强制结束程序。`;
+      `当前 ${fmtBytes(appTotal)}；过去 7 天最高 ${appLimit ? fmtBytes(appLimit) : '记录中'}。\n` +
+      `这个数值会保留 7 天，用来对比本软件的内存变化。`;
   }
   const appSub = $('#appMemSub');
   if (appSub) appSub.textContent = appLimit
-    ? `上限 ${fmtBytes(appLimit)} · 后台 ${fmtBytes(mem.rss)}`
+    ? `7 天最高 ${fmtBytes(appLimit)} · 后台 ${fmtBytes(mem.rss)}`
     : `后台 ${fmtBytes(mem.rss)} · 界面 ${fmtBytes(jsHeap)}`;
   const appBar = $('#appMemBar');
   if (appBar) {
@@ -2801,13 +2801,13 @@ function renderMemory(mem) {
   }
   const limitEl = $('#appMemLimit');
   if (limitEl) {
-    limitEl.textContent = appLimit ? `上限 ${fmtBytes(appLimit)}` : '上限 —';
+    limitEl.textContent = appLimit ? `7 天最高 ${fmtBytes(appLimit)}` : '7 天最高 —';
     limitEl.title = appLimit
-      ? `本软件内存软上限：${fmtBytes(appLimit)}。超过后会清理部分缓存，不会强制结束程序。`
+      ? `过去 7 天记录到的本软件最高内存：${fmtBytes(appLimit)}。`
       : '';
   }
   const appCard = $('#appMemCard');
-  if (appCard) appCard.classList.toggle('over-limit', !!appLimit && (appTotal > appLimit || !!mem.overLimit));
+  if (appCard) appCard.classList.remove('over-limit');
 
   const sysEl = $('#sysMem');
   if (sysEl) {

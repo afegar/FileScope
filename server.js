@@ -24,17 +24,78 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const CONCURRENCY = Math.max(6, Math.min(64, Number(process.env.FILE_SCOPE_CONCURRENCY || 48)));
 const TOP_FILES_MAX = 1200;
 const LIST_LIMIT = 1500;
-const APP_VERSION = '1.5.1';
-const MB = 1024 * 1024;
-const APP_MEMORY_LIMIT = (() => {
-  const configured = Number(process.env.FILE_SCOPE_APP_MEMORY_LIMIT_MB || 0);
-  if (configured > 0) return Math.max(256 * MB, Math.min(4096 * MB, configured * MB));
-  return Math.max(768 * MB, Math.min(2048 * MB, Math.floor(os.totalmem() * 0.10)));
-})();
+const APP_VERSION = '1.5.2';
 
 const STATE_DIR = process.env.FILE_SCOPE_STATE_DIR || path.join(__dirname, 'data');
 const DATA_DIR = process.env.FILE_SCOPE_DATA_DIR || STATE_DIR;
 const LAUNCHER_EXE = process.env.FILE_SCOPE_EXE || '';
+const APP_MEMORY_FILE = path.join(DATA_DIR, 'app-memory-history.json');
+const APP_MEMORY_WINDOW_MS = 7 * 24 * 3600 * 1000;
+const APP_MEMORY_SAMPLE_MS = 60 * 1000;
+let appMemoryPoints = [];
+let appMemoryLastAt = 0;
+let appMemorySaveTimer = null;
+
+function loadAppMemoryHistory() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(APP_MEMORY_FILE, 'utf8'));
+    const points = Array.isArray(raw) ? raw : raw && raw.points;
+    if (!Array.isArray(points)) return;
+    const cutoff = Date.now() - APP_MEMORY_WINDOW_MS;
+    appMemoryPoints = points
+      .filter((p) => p && Number(p.t) >= cutoff && Number(p.used) > 0)
+      .map((p) => ({ t: Number(p.t), used: Number(p.used) }))
+      .sort((a, b) => a.t - b.t)
+      .slice(-10080);
+    const last = appMemoryPoints[appMemoryPoints.length - 1];
+    appMemoryLastAt = last ? last.t : 0;
+  } catch {}
+}
+
+function scheduleAppMemorySave() {
+  if (appMemorySaveTimer) return;
+  appMemorySaveTimer = setTimeout(() => {
+    appMemorySaveTimer = null;
+    try {
+      const tmp = APP_MEMORY_FILE + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify({ version: 1, points: appMemoryPoints }), 'utf8');
+      fs.renameSync(tmp, APP_MEMORY_FILE);
+    } catch {}
+  }, 5000);
+  if (appMemorySaveTimer.unref) appMemorySaveTimer.unref();
+}
+
+function recordAppMemory(used) {
+  if (!used || !isFinite(used)) return;
+  const now = Date.now();
+  const cutoff = now - APP_MEMORY_WINDOW_MS;
+  let changed = false;
+  if (appMemoryPoints.length && appMemoryPoints[0].t < cutoff) {
+    appMemoryPoints = appMemoryPoints.filter((p) => p.t >= cutoff);
+    changed = true;
+  }
+  const last = appMemoryPoints[appMemoryPoints.length - 1];
+  if (last && now - last.t < APP_MEMORY_SAMPLE_MS) {
+    if (used > last.used) {
+      last.used = used;
+      changed = true;
+    }
+  } else {
+    appMemoryPoints.push({ t: now, used });
+    appMemoryLastAt = now;
+    changed = true;
+  }
+  if (appMemoryPoints.length > 10080) appMemoryPoints = appMemoryPoints.slice(-10080);
+  if (changed) scheduleAppMemorySave();
+}
+
+function appMemoryPeak7d() {
+  let peak = 0;
+  for (const p of appMemoryPoints) {
+    if (p.used > peak) peak = p.used;
+  }
+  return peak;
+}
 
 try {
   fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -66,13 +127,14 @@ let lastHistoryAt = 0;
 let phase = 'starting';
 let flushTimer = null;
 let flushing = false;
-let lastMemoryTrimAt = 0;
 
 /* ------------------------------ 系统监控 ------------------------------ */
 
 const NET_HISTORY_MAX = 90;
 let netPrev = null;
 let netBusy = false;
+let netFallbackBusy = false;
+let netFallbackNext = 0;
 let netHistory = [];
 let netSnapshot = {
   at: 0,
@@ -370,6 +432,16 @@ function refreshCapacity(d) {
 
 const DRIVE_META_SCRIPT = `
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
+$usbLetters = @{}
+try {
+  foreach ($disk in (Get-CimInstance Win32_DiskDrive | Where-Object { $_.InterfaceType -eq 'USB' -or $_.MediaType -like '*Removable*' })) {
+    foreach ($part in (Get-CimAssociatedInstance -InputObject $disk -Association Win32_DiskDriveToDiskPartition -ErrorAction SilentlyContinue)) {
+      foreach ($logical in (Get-CimAssociatedInstance -InputObject $part -Association Win32_LogicalDiskToPartition -ErrorAction SilentlyContinue)) {
+        if ($logical.DeviceID) { $usbLetters[[string]$logical.DeviceID] = $true }
+      }
+    }
+  }
+} catch {}
 $out = @()
 foreach ($ld in (Get-CimInstance Win32_LogicalDisk)) {
   if ($ld.DriveType -ne 2 -and $ld.DriveType -ne 3) { continue }
@@ -380,6 +452,7 @@ foreach ($ld in (Get-CimInstance Win32_LogicalDisk)) {
     $pd = Get-PhysicalDisk -DeviceNumber $part.DiskNumber -ErrorAction SilentlyContinue
     if ($pd) { $bus = [string]$pd.BusType }
   } catch {}
+  if (-not $bus -and $usbLetters.ContainsKey($letter)) { $bus = 'USB' }
   $out += [pscustomobject]@{
     letter = $letter
     driveType = [int]$ld.DriveType
@@ -567,10 +640,10 @@ function checkDriveChanges() {
     const meta = queryDriveMeta();
     for (const letter of candidates) {
       const m = meta.get(letter + ':');
-      if (!m) continue;
-      if (m.driveType !== 2 && m.driveType !== 3) continue;
-      if (!m.removable) continue;
-      addRemovableDrive(letter, m).catch(() => {});
+      if (m && m.driveType !== 2 && m.driveType !== 3) continue;
+      // 新出现的盘符直接进入 U 盘面板。部分 USB 硬盘会被系统报告成
+      // DriveType 3，且 Get-PhysicalDisk 取不到 BusType，不能再依赖 bus。
+      addRemovableDrive(letter, { ...(m || {}), removable: true }).catch(() => {});
     }
   }
 
@@ -1658,23 +1731,14 @@ function appMemoryUsed() {
   return Math.max(Number(procSnapshot.groupWs) || 0, process.memoryUsage().rss || 0);
 }
 
-function trimAppMemory() {
-  const used = appMemoryUsed();
-  if (used < APP_MEMORY_LIMIT) return false;
-  if (Date.now() - lastMemoryTrimAt < 30000) return false;
-  listingCache.clear();
-  if (recentChanges.length > 40) recentChanges.length = 40;
-  if (history.length > 1440) history.splice(0, history.length - 1440);
-  lastMemoryTrimAt = Date.now();
-  return true;
-}
-
   if (p === '/api/memory') {
     const m = process.memoryUsage();
     const total = os.totalmem();
     const free = os.freemem();
-    const trimmed = trimAppMemory();
     const usedApp = appMemoryUsed();
+    recordAppMemory(usedApp);
+    const peak7d = appMemoryPeak7d();
+    const appLimit = Math.max(peak7d, usedApp);
     return sendJson(res, 200, {
       rss: m.rss,
       heapTotal: m.heapTotal,
@@ -1692,9 +1756,12 @@ function trimAppMemory() {
       processCount: procSnapshot.total,
       appProcesses: procSnapshot.groupWs || 0,
       appUsed: usedApp,
-      appLimit: APP_MEMORY_LIMIT,
-      overLimit: usedApp > APP_MEMORY_LIMIT,
-      trimmed,
+      appLimit,
+      appPeak7d: peak7d,
+      appMemoryWindowDays: 7,
+      appMemoryPoints: appMemoryPoints.length,
+      overLimit: false,
+      trimmed: false,
     });
   }
 
@@ -1955,10 +2022,10 @@ function sampleNetwork() {
     return;
   }
   netBusy = true;
-  execFile('netstat.exe', ['-e'], { windowsHide: true, timeout: 1500, encoding: 'buffer' }, (err, stdout) => {
+  execFile('netstat.exe', ['-e'], { windowsHide: true, timeout: 4000, encoding: 'buffer' }, (err, stdout) => {
     netBusy = false;
     if (err) {
-      netSnapshot.error = err.message;
+      sampleNetworkFallback(err);
       return;
     }
     let text;
@@ -1967,13 +2034,51 @@ function sampleNetwork() {
     } catch {
       text = String(stdout || '');
     }
-    const m = text.match(/^\s*(?:Bytes|字节)\s+(\d+)\s+(\d+)/mi);
+    const m = text.match(/^\s*(?:Bytes|字节)\s+([\d,]+)\s+([\d,]+)/mi);
     if (!m) {
       netSnapshot.error = '无法解析网络计数器';
+      sampleNetworkFallback(new Error('netstat parse failed'));
       return;
     }
-    updateNetworkCounters(Number(m[1]), Number(m[2]));
+    updateNetworkCounters(Number(String(m[1]).replace(/,/g, '')), Number(String(m[2]).replace(/,/g, '')));
   });
+}
+
+function sampleNetworkFallback(reason) {
+  if (netFallbackBusy) return;
+  const now = Date.now();
+  if (now < netFallbackNext) return;
+  netFallbackBusy = true;
+  netFallbackNext = now + 8000;
+  const script = [
+    "$ErrorActionPreference='SilentlyContinue'",
+    '$rx=0; $tx=0',
+    'try {',
+    '  foreach ($s in (Get-NetAdapterStatistics -ErrorAction Stop)) { $rx += [double]$s.ReceivedBytes; $tx += [double]$s.SentBytes }',
+    '} catch {',
+    '  try { foreach ($s in (Get-CimInstance Win32_PerfRawData_Tcpip_NetworkInterface)) { $rx += [double]$s.BytesReceivedPersec; $tx += [double]$s.BytesSentPersec } } catch {}',
+    '}',
+    'Write-Output ("{0} {1}" -f [long]$rx,[long]$tx)',
+  ].join('\n');
+  execFile(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
+    { windowsHide: true, timeout: 8000, encoding: 'buffer' },
+    (err, stdout) => {
+      netFallbackBusy = false;
+      if (err) {
+        netSnapshot.error = reason ? String(reason.message || reason) : '网络计数器不可用';
+        return;
+      }
+      const text = new TextDecoder('utf8').decode(stdout);
+      const m = text.match(/(\d+)\s+(\d+)/);
+      if (!m) {
+        netSnapshot.error = '网络计数器不可用';
+        return;
+      }
+      updateNetworkCounters(Number(m[1]), Number(m[2]));
+    }
+  );
 }
 
 function updateNetworkCounters(rx, tx) {
@@ -2282,6 +2387,7 @@ async function boot() {
     process.exit(1);
   }
   loadHistory();
+  loadAppMemoryHistory();
   const port = await listenWithFallback();
   writeRuntimeState(port);
   const url = `http://${HOST}:${port}`;
