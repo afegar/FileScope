@@ -21,10 +21,13 @@ const HOST = '127.0.0.1';
 const IS_WIN = process.platform === 'win32';
 const PORT = Number(process.env.FILE_SCOPE_PORT || 4780);
 const PUBLIC_DIR = path.join(__dirname, 'public');
-const CONCURRENCY = Math.max(6, Math.min(64, Number(process.env.FILE_SCOPE_CONCURRENCY || 48)));
+// 并行遍历思路参考 diskus / dua；并发不超过 CPU 的 3 倍，低配机器更稳。
+const CPU_COUNT = Math.max(1, (os.cpus() || []).length);
+const CONCURRENCY = Math.max(6, Math.min(64, Number(process.env.FILE_SCOPE_CONCURRENCY || Math.max(16, CPU_COUNT * 3))));
+const STAT_CHUNK = Math.max(8, Math.min(32, Math.ceil(CONCURRENCY / 2)));
 const TOP_FILES_MAX = 1200;
 const LIST_LIMIT = 1500;
-const APP_VERSION = '1.5.2';
+const APP_VERSION = '1.5.3';
 
 const STATE_DIR = process.env.FILE_SCOPE_STATE_DIR || path.join(__dirname, 'data');
 const DATA_DIR = process.env.FILE_SCOPE_DATA_DIR || STATE_DIR;
@@ -207,21 +210,29 @@ function shouldSkipPosix(p) {
 // ---------------------------------------------------------------------------
 
 class DirNode {
-  constructor(name, fullPath, drive, parent) {
+  constructor(name, fullPath, _drive, parent) {
     this.name = name;
     this.path = fullPath;
-    this.drive = drive;
     this.parent = parent || null;
     this.ownSize = 0; // 直接子文件大小
     this.ownFiles = 0; // 直接子文件数量
     this.totalSize = 0; // 整个子树大小
     this.totalFiles = 0;
     this.totalDirs = 0; // 子孙目录数量（不含自身）
-    this.children = new Map(); // lower(name) -> DirNode
+    // 参考 WinDirStat 的惰性分配：只有出现子目录时才创建 Map。
+    this.children = null; // 只有存在子目录时才创建 Map，叶目录节省内存
     this.ext = null; // Map<ext, {bytes, files}>，仅直接子文件
     this.state = 'pending';
-    this.errors = 0;
   }
+}
+
+const EMPTY_CHILDREN = new Map();
+function ensureChildren(node) {
+  if (!node.children) node.children = new Map();
+  return node.children;
+}
+function childValues(node) {
+  return node.children ? node.children.values() : EMPTY_CHILDREN.values();
 }
 
 class TopHeap {
@@ -290,12 +301,18 @@ function addTotals(node, bytes, files, dirs) {
   }
 }
 
+const EXT_CACHE = new Map();
 function extOf(name) {
   const dot = name.lastIndexOf('.');
   if (dot <= 0) return '(无扩展名)';
   const ext = name.slice(dot + 1).toLowerCase();
   if (!ext || ext.length > 12 || /[\\/]/.test(ext)) return '(无扩展名)';
-  return ext;
+  let cached = EXT_CACHE.get(ext);
+  if (!cached) {
+    cached = ext;
+    if (EXT_CACHE.size < 2048) EXT_CACHE.set(ext, cached);
+  }
+  return cached;
 }
 
 function bumpExtMap(map, ext, bytes, files) {
@@ -333,14 +350,14 @@ function subtractSubtreeExts(node) {
     if (n.ext) {
       for (const [ext, v] of n.ext) bumpExtMap(extStats, ext, -v.bytes, -v.files);
     }
-    for (const c of n.children.values()) stack.push(c);
+    for (const c of childValues(n)) stack.push(c);
   }
 }
 
-function offerTop(fullPath, size, drive, mtimeMs) {
+function offerTop(fullPath, name, size, drive, mtimeMs) {
   topHeap.offer({
     path: fullPath,
-    name: path.basename(fullPath),
+    name,
     size,
     drive,
     mtime: mtimeMs || 0,
@@ -678,13 +695,12 @@ function suspiciousReason(name) {
   return null;
 }
 
-function onFileSeen(node, fullPath, size, mtimeMs, drive) {
+function onFileSeen(node, fullPath, name, size, mtimeMs, drive) {
   drive.files += 1;
   drive.bytes += size;
-  offerTop(fullPath, size, drive.letter, mtimeMs);
-  trackFileExt(node, path.basename(fullPath), size);
+  offerTop(fullPath, name, size, drive.letter, mtimeMs);
+  trackFileExt(node, name, size);
   if (drive.removable) {
-    const name = path.basename(fullPath);
     if (drive.allFiles.length < 250000) {
       drive.allFiles.push({ name, path: fullPath, size, mtime: mtimeMs || 0 });
     }
@@ -715,7 +731,6 @@ async function scanOneDir(node, drive, queue) {
     entries = await listEntries(node.path);
   } catch (err) {
     node.state = 'error';
-    node.errors += 1;
     drive.errors += 1;
     pushError(node.path, err);
     return;
@@ -732,7 +747,7 @@ async function scanOneDir(node, drive, queue) {
       if (!child) {
         child = new DirNode(ent.name, full, drive.letter, node);
         nodes.set(key, child);
-        node.children.set(lower(ent.name), child);
+        ensureChildren(node).set(lower(ent.name), child);
         drive.dirs += 1;
         addTotals(node, 0, 0, 1);
         queue.push(child);
@@ -744,7 +759,7 @@ async function scanOneDir(node, drive, queue) {
     }
   }
 
-  const CHUNK = 48;
+  const CHUNK = STAT_CHUNK;
   for (let i = 0; i < fileNames.length; i += CHUNK) {
     const chunk = fileNames.slice(i, i + CHUNK);
     const stats = await Promise.all(
@@ -768,7 +783,7 @@ async function scanOneDir(node, drive, queue) {
         if (!nodes.has(key)) {
           const child = new DirNode(chunk[j], full, drive.letter, node);
           nodes.set(key, child);
-          node.children.set(lower(chunk[j]), child);
+          ensureChildren(node).set(lower(chunk[j]), child);
           drive.dirs += 1;
           addTotals(node, 0, 0, 1);
           queue.push(child);
@@ -778,7 +793,7 @@ async function scanOneDir(node, drive, queue) {
       if (!st.isFile()) continue;
       addSize += st.size;
       addFiles += 1;
-      onFileSeen(node, full, st.size, st.mtimeMs, drive);
+      onFileSeen(node, full, chunk[j], st.size, st.mtimeMs, drive);
     }
     if (addSize || addFiles) {
       node.ownSize += addSize;
@@ -926,7 +941,7 @@ async function rescanDir(node, drive) {
       if (!nodes.has(key)) {
         const child = new DirNode(ent.name, full, drive.letter, node);
         nodes.set(key, child);
-        node.children.set(lower(ent.name), child);
+        ensureChildren(node).set(lower(ent.name), child);
         drive.dirs += 1;
         addTotals(node, 0, 0, 1);
         newDirs.push(child);
@@ -939,7 +954,7 @@ async function rescanDir(node, drive) {
   let ownSize = 0;
   let ownFiles = 0;
   const newExt = new Map();
-  const CHUNK = 48;
+  const CHUNK = STAT_CHUNK;
   for (let i = 0; i < fileNames.length; i += CHUNK) {
     const chunk = fileNames.slice(i, i + CHUNK);
     const stats = await Promise.all(
@@ -953,20 +968,20 @@ async function rescanDir(node, drive) {
       ownSize += st.size;
       ownFiles += 1;
       const full = path.join(node.path, chunk[j]);
-      offerTop(full, st.size, drive.letter, st.mtimeMs);
+      offerTop(full, chunk[j], st.size, drive.letter, st.mtimeMs);
       bumpExtMap(newExt, extOf(chunk[j]), st.size, 1);
     }
   }
 
   // 删除已经不存在的子目录
-  for (const [key, child] of [...node.children]) {
+  for (const [key, child] of (node.children ? [...node.children] : [])) {
     if (!seen.has(key)) {
       const s = child.totalSize;
       const f = child.totalFiles;
       const dc = 1 + child.totalDirs;
       subtractSubtreeExts(child);
       removeSubtree(child);
-      node.children.delete(key);
+      if (node.children) node.children.delete(key);
       addTotals(node, -s, -f, -dc);
       drive.files -= f;
       drive.bytes -= s;
@@ -1002,7 +1017,7 @@ function removeSubtree(node) {
   while (stack.length) {
     const n = stack.pop();
     nodes.delete(lower(n.path));
-    for (const c of n.children.values()) stack.push(c);
+    for (const c of childValues(n)) stack.push(c);
   }
 }
 
@@ -1039,7 +1054,7 @@ async function flushWatch() {
           if (!child) {
             child = new DirNode(path.basename(it.path), it.path, drive.letter, parentNode);
             nodes.set(key, child);
-            parentNode.children.set(path.basename(it.path).toLowerCase(), child);
+            ensureChildren(parentNode).set(path.basename(it.path).toLowerCase(), child);
             drive.dirs += 1;
             addTotals(parentNode, 0, 0, 1);
             created = true;
@@ -1142,9 +1157,11 @@ function buildStarData(scope, limit = 2400) {
       });
       count += 1;
       if (depth >= maxDepth) return;
-      const children = [...node.children.values()]
-        .filter((c) => c.totalSize > 0)
-        .sort((a, b) => b.totalSize - a.totalSize);
+      const children = node.children
+        ? [...node.children.values()]
+            .filter((c) => c.totalSize > 0)
+            .sort((a, b) => b.totalSize - a.totalSize)
+        : [];
       const maxKids = depth === 0 ? 64 : depth === 1 ? 36 : 20;
       for (const child of children.slice(0, maxKids)) {
         visit(child, id, depth + 1);
@@ -1323,7 +1340,7 @@ async function buildListing(rawPath, opts = {}) {
     truncated: totalChildren > LIST_LIMIT,
   };
   listingCache.set(key, { t: Date.now(), data });
-  if (listingCache.size > 48) listingCache.delete(listingCache.keys().next().value);
+  if (listingCache.size > 24) listingCache.delete(listingCache.keys().next().value);
   return data;
 }
 
@@ -1338,7 +1355,7 @@ function searchNodes(q) {
         path: node.path,
         size: node.totalSize,
         files: node.totalFiles,
-        drive: node.drive,
+        drive: driveOf(node.path),
       });
       if (dirs.length > 4000) break;
     }

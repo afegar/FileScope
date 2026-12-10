@@ -17,8 +17,9 @@ const state = {
   feed: [],
   reqToken: 0,
   lastAutoRefresh: 0,
-  lastTableHtml: '',
   lastDriveHtml: '',
+  tableRenderToken: 0,
+  tableAppendTimer: null,
   feedInitialized: false,
   searchTimer: null,
   chartItems: [],
@@ -1165,7 +1166,6 @@ async function loadDir(p, opts = {}) {
     state.listing = data;
     state.path = data.path;
     if (previousPath !== data.path) resetChartZoom(false);
-    state.lastTableHtml = '';
     hideSearch();
     render();
     if (!opts.silent) {
@@ -1788,12 +1788,33 @@ function renderTable() {
         </td>
         <td class="td-time" data-tip="${esc(mtimeTip)}">${mtime}</td>
       </tr>`;
-  }).join('');
+  });
 
-  if (html !== state.lastTableHtml) {
-    state.lastTableHtml = html;
-    tbody.innerHTML = html;
+  // 大目录先渲染前 250 行，其余分块追加，避免一次性布局 1000+ 行卡住界面。
+  const token = ++state.tableRenderToken;
+  if (state.tableAppendTimer) {
+    clearTimeout(state.tableAppendTimer);
+    state.tableAppendTimer = null;
   }
+  const FIRST = 250;
+  const CHUNK = 250;
+  tbody.innerHTML = html.slice(0, FIRST).join('');
+  let cursor = FIRST;
+  const append = () => {
+    if (token !== state.tableRenderToken) return;
+    if (cursor >= html.length) {
+      state.tableAppendTimer = null;
+      return;
+    }
+    tbody.insertAdjacentHTML('beforeend', html.slice(cursor, cursor + CHUNK).join(''));
+    cursor += CHUNK;
+    if (cursor < html.length) {
+      state.tableAppendTimer = setTimeout(append, 0);
+    } else {
+      state.tableAppendTimer = null;
+    }
+  };
+  if (html.length > FIRST) state.tableAppendTimer = setTimeout(append, 0);
 
   $$('.file-table th.sortable').forEach((th) => {
     const active = th.dataset.sort === state.sortKey;

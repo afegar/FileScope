@@ -74,8 +74,8 @@ build/chrome-test*/
 源码上传完后：
 
 1. 仓库右侧点 `Releases` → `Create a new release`。
-2. Tag：`v1.5.2`。
-3. Title：`FileScope 1.5.2`。
+2. Tag：`v1.5.3`。
+3. Title：`FileScope 1.5.3`。
 4. 上传附件：
    - `FileScope.exe`（最新版主程序）
    - `更新到最新版.cmd`（旧版本用户直接更新）

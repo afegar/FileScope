@@ -20,6 +20,8 @@ namespace FileScopeLauncher
         private Rectangle normalBounds;
         private FormWindowState normalState;
         private bool normalTopMost;
+        private bool suspendedByMinimize;
+        private bool suspendBusy;
 
         public WebViewForm(string userDataFolder)
         {
@@ -44,6 +46,39 @@ namespace FileScopeLauncher
             catch { }
             Controls.Add(webView);
             FormClosing += OnFormClosing;
+            Resize += OnWindowResize;
+        }
+
+        private async void OnWindowResize(object sender, EventArgs e)
+        {
+            if (!initialized || webView.CoreWebView2 == null) return;
+            if (WindowState == FormWindowState.Minimized)
+            {
+                if (suspendedByMinimize || suspendBusy) return;
+                suspendBusy = true;
+                try
+                {
+                    suspendedByMinimize = await webView.CoreWebView2.TrySuspendAsync();
+                    if (suspendedByMinimize) Program.LogMessage("webview suspended while minimized");
+                }
+                catch { }
+                finally { suspendBusy = false; }
+            }
+            else if (suspendedByMinimize)
+            {
+                suspendBusy = true;
+                try
+                {
+                    webView.CoreWebView2.Resume();
+                    Program.LogMessage("webview resumed");
+                }
+                catch { }
+                finally
+                {
+                    suspendedByMinimize = false;
+                    suspendBusy = false;
+                }
+            }
         }
 
         protected override void OnHandleCreated(EventArgs e)
