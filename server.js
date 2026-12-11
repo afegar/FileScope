@@ -27,7 +27,7 @@ const CONCURRENCY = Math.max(6, Math.min(64, Number(process.env.FILE_SCOPE_CONCU
 const STAT_CHUNK = Math.max(8, Math.min(32, Math.ceil(CONCURRENCY / 2)));
 const TOP_FILES_MAX = 1200;
 const LIST_LIMIT = 1500;
-const APP_VERSION = '1.5.3';
+const APP_VERSION = '1.5.7';
 
 const STATE_DIR = process.env.FILE_SCOPE_STATE_DIR || path.join(__dirname, 'data');
 const DATA_DIR = process.env.FILE_SCOPE_DATA_DIR || STATE_DIR;
@@ -111,6 +111,25 @@ const STARTED_AT = Date.now();
 const nodes = new Map(); // lower(path) -> DirNode
 const drives = [];
 const extStats = new Map(); // ext -> {bytes, files}
+const AGE_BUCKET_DEFS = [
+  { id: '7d', label: '7 天内', max: 7 * 86400000 },
+  { id: '30d', label: '7–30 天', max: 30 * 86400000 },
+  { id: '180d', label: '1–6 个月', max: 180 * 86400000 },
+  { id: '365d', label: '6–12 个月', max: 365 * 86400000 },
+  { id: '730d', label: '1–2 年', max: 730 * 86400000 },
+  { id: 'older', label: '2 年以上', max: Infinity },
+];
+const SIZE_BUCKET_DEFS = [
+  { id: 'zero', label: '0 B', max: 1 },
+  { id: 'kb', label: '< 1 KB', max: 1024 },
+  { id: 'mb', label: '< 1 MB', max: 1024 * 1024 },
+  { id: '100mb', label: '< 100 MB', max: 100 * 1024 * 1024 },
+  { id: '1gb', label: '< 1 GB', max: 1024 * 1024 * 1024 },
+  { id: 'huge', label: '≥ 1 GB', max: Infinity },
+];
+const ageStats = new Map();
+const sizeStats = new Map();
+const junkStats = { files: 0, bytes: 0, kinds: new Map(), top: [] };
 const recentChanges = []; // 最近的实时变化
 const errors = [];
 const sseClients = new Set();
@@ -120,6 +139,8 @@ const dirtyDirs = new Map(); // lower(path) -> path，待重算的目录
 const rescanLast = new Map();
 const activeScans = new Set(); // 正在扫描的子树根路径（小写）
 const watchers = [];
+let topDirsCache = { at: 0, data: null };
+let emptyDirsCache = { at: 0, data: null };
 
 const HISTORY_FILE = path.join(DATA_DIR, 'history.jsonl');
 const HISTORY_RETENTION_MS = 7 * 24 * 3600 * 1000;
@@ -285,6 +306,58 @@ class TopHeap {
 }
 
 const topHeap = new TopHeap(TOP_FILES_MAX);
+
+class RecentHeap {
+  constructor(max) {
+    this.max = max;
+    this.a = [];
+  }
+  offer(item) {
+    if (!item || !item.mtime) return;
+    if (this.a.length < this.max) {
+      this.a.push(item);
+      this._up(this.a.length - 1);
+    } else if (item.mtime > this.a[0].mtime) {
+      this.a[0] = item;
+      this._down(0);
+    }
+  }
+  _up(i) {
+    const a = this.a;
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (a[p].mtime <= a[i].mtime) break;
+      [a[p], a[i]] = [a[i], a[p]];
+      i = p;
+    }
+  }
+  _down(i) {
+    const a = this.a;
+    const n = a.length;
+    for (;;) {
+      let s = i;
+      const l = i * 2 + 1;
+      const r = l + 1;
+      if (l < n && a[l].mtime < a[s].mtime) s = l;
+      if (r < n && a[r].mtime < a[s].mtime) s = r;
+      if (s === i) break;
+      [a[s], a[i]] = [a[i], a[s]];
+      i = s;
+    }
+  }
+  list() {
+    const seen = new Set();
+    const out = [];
+    for (const item of this.a) {
+      const key = lower(item.path);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(item);
+    }
+    return out.sort((a, b) => b.mtime - a.mtime);
+  }
+}
+const recentHeap = new RecentHeap(300);
 const driveByLetter = new Map();
 
 // ---------------------------------------------------------------------------
@@ -330,6 +403,43 @@ function trackFileExt(node, name, size) {
   bumpExtMap(extStats, ext, size, 1);
 }
 
+function bumpBucket(map, key, size) {
+  const cur = map.get(key) || { files: 0, bytes: 0 };
+  cur.files += 1;
+  cur.bytes += size;
+  map.set(key, cur);
+}
+
+function trackFileInsights(fullPath, name, size, mtimeMs) {
+  const age = mtimeMs > 0 ? Date.now() - mtimeMs : Infinity;
+  let ageKey = 'older';
+  for (const b of AGE_BUCKET_DEFS) {
+    if (age < b.max) { ageKey = b.id; break; }
+  }
+  bumpBucket(ageStats, ageKey, size);
+
+  let sizeKey = 'huge';
+  for (const b of SIZE_BUCKET_DEFS) {
+    if (size < b.max) { sizeKey = b.id; break; }
+  }
+  bumpBucket(sizeStats, sizeKey, size);
+
+  const p = String(fullPath).toLowerCase();
+  if (p.includes('\\windows\\winsxs\\') || p.includes('\\windows\\servicing\\')) return;
+  let kind = null;
+  if (/\\temp\\|\\tmp\\/.test(p)) kind = 'temp';
+  else if (/\\cache\\|\\caches\\/.test(p)) kind = 'cache';
+  else if (/\\.log$|\\logs\\/.test(p)) kind = 'log';
+  else if (/\\.(bak|old|tmp|dmp)$|~\\$/.test(p)) kind = 'backup';
+  if (!kind) return;
+  junkStats.files += 1;
+  junkStats.bytes += size;
+  junkStats.kinds.set(kind, (junkStats.kinds.get(kind) || 0) + size);
+  if (junkStats.top.length < 20) {
+    junkStats.top.push({ name, path: fullPath, size, kind });
+  }
+}
+
 function applyExtDiff(oldMap, newMap) {
   const keys = new Set();
   if (oldMap) for (const k of oldMap.keys()) keys.add(k);
@@ -361,6 +471,17 @@ function offerTop(fullPath, name, size, drive, mtimeMs) {
     size,
     drive,
     mtime: mtimeMs || 0,
+  });
+}
+
+function offerRecent(fullPath, name, size, drive, mtimeMs) {
+  if (!mtimeMs) return;
+  recentHeap.offer({
+    path: fullPath,
+    name,
+    size,
+    drive,
+    mtime: mtimeMs,
   });
 }
 
@@ -699,7 +820,9 @@ function onFileSeen(node, fullPath, name, size, mtimeMs, drive) {
   drive.files += 1;
   drive.bytes += size;
   offerTop(fullPath, name, size, drive.letter, mtimeMs);
+  offerRecent(fullPath, name, size, drive.letter, mtimeMs);
   trackFileExt(node, name, size);
+  trackFileInsights(fullPath, name, size, mtimeMs);
   if (drive.removable) {
     if (drive.allFiles.length < 250000) {
       drive.allFiles.push({ name, path: fullPath, size, mtime: mtimeMs || 0 });
@@ -969,6 +1092,8 @@ async function rescanDir(node, drive) {
       ownFiles += 1;
       const full = path.join(node.path, chunk[j]);
       offerTop(full, chunk[j], st.size, drive.letter, st.mtimeMs);
+      offerRecent(full, chunk[j], st.size, drive.letter, st.mtimeMs);
+      trackFileInsights(full, chunk[j], st.size, st.mtimeMs);
       bumpExtMap(newExt, extOf(chunk[j]), st.size, 1);
     }
   }
@@ -1095,7 +1220,7 @@ async function flushWatch() {
     }
 
     for (const child of newDirs) {
-      scanTree(child, driveByLetter.get(child.drive))
+      scanTree(child, driveByLetter.get(driveOf(child.path)))
         .then(() => broadcastInvalidate([child.path]))
         .catch(() => {});
     }
@@ -1732,6 +1857,72 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, {
       files: topHeap.list().slice(0, limit),
       total: topHeap.list().length,
+    });
+  }
+
+  if (p === '/api/top-dirs') {
+    const limit = Math.max(5, Math.min(30, Number(url.searchParams.get('limit') || 10)));
+    if (!topDirsCache.data || Date.now() - topDirsCache.at > 8000) {
+      const list = [];
+      for (const node of nodes.values()) {
+        if (!node.parent || !node.totalSize) continue;
+        list.push({
+          name: node.name,
+          path: node.path,
+          drive: driveOf(node.path),
+          size: node.totalSize,
+          files: node.totalFiles,
+          dirs: node.totalDirs,
+        });
+      }
+      list.sort((a, b) => b.size - a.size);
+      topDirsCache = { at: Date.now(), data: list.slice(0, 30) };
+    }
+    return sendJson(res, 200, { dirs: topDirsCache.data.slice(0, limit) });
+  }
+
+  if (p === '/api/recent-files') {
+    const limit = Math.max(5, Math.min(30, Number(url.searchParams.get('limit') || 10)));
+    return sendJson(res, 200, {
+      files: recentHeap.list().slice(0, limit),
+      total: recentHeap.list().length,
+    });
+  }
+
+  if (p === '/api/insights') {
+    if (!emptyDirsCache.data || Date.now() - emptyDirsCache.at > 10000) {
+      const empty = [];
+      for (const node of nodes.values()) {
+        if (!node.parent) continue;
+        if (node.totalFiles === 0 && (!node.children || node.children.size === 0)) {
+          empty.push({ name: node.name, path: node.path, drive: driveOf(node.path) });
+        }
+      }
+      empty.sort((a, b) => a.path.localeCompare(b.path));
+      emptyDirsCache = { at: Date.now(), data: empty.slice(0, 30) };
+    }
+    const age = AGE_BUCKET_DEFS.map((b) => ({ id: b.id, label: b.label, ...(ageStats.get(b.id) || { files: 0, bytes: 0 }) }));
+    const sizes = SIZE_BUCKET_DEFS.map((b) => ({ id: b.id, label: b.label, ...(sizeStats.get(b.id) || { files: 0, bytes: 0 }) }));
+    const cutoff = Date.now() - 365 * 86400000;
+    const oldLarge = topHeap.list()
+      .filter((f) => f.mtime && f.mtime < cutoff)
+      .sort((a, b) => a.mtime - b.mtime)
+      .slice(0, 12);
+    const junkKinds = [...junkStats.kinds.entries()]
+      .map(([kind, bytes]) => ({ kind, bytes }))
+      .sort((a, b) => b.bytes - a.bytes);
+    return sendJson(res, 200, {
+      age,
+      sizes,
+      emptyDirs: emptyDirsCache.data,
+      emptyDirsTotal: emptyDirsCache.data.length,
+      oldLarge,
+      junk: {
+        files: junkStats.files,
+        bytes: junkStats.bytes,
+        kinds: junkKinds,
+        top: junkStats.top.slice(0, 8),
+      },
     });
   }
 

@@ -57,6 +57,8 @@ const state = {
   viewRequest: 0,
   lastRevealPath: '',
   lastRevealAt: 0,
+  bookmarks: [],
+  recentDirs: [],
 };
 
 const chart = {
@@ -155,7 +157,861 @@ function toast(msg) {
   }, 3200);
 }
 
-/* ------------------------------ 初始化 ------------------------------ */
+/* ------------------------------ 文件浏览辅助 ------------------------------ */
+
+function loadFileBrowserState() {
+  try {
+    const b = JSON.parse(localStorage.getItem(BOOKMARKS_KEY) || '[]');
+    if (Array.isArray(b)) state.bookmarks = b.filter((x) => x && x.path).slice(0, 24);
+  } catch {}
+  try {
+    const r = JSON.parse(localStorage.getItem(RECENT_DIRS_KEY) || '[]');
+    if (Array.isArray(r)) state.recentDirs = r.filter((x) => x && x.path).slice(0, 12);
+  } catch {}
+}
+
+function saveBookmarks() {
+  try { localStorage.setItem(BOOKMARKS_KEY, JSON.stringify(state.bookmarks)); } catch {}
+}
+function saveRecentDirs() {
+  try { localStorage.setItem(RECENT_DIRS_KEY, JSON.stringify(state.recentDirs)); } catch {}
+}
+
+function currentDirName() {
+  const L = state.listing;
+  return (L && (L.name || L.path)) || state.path || '';
+}
+
+function addCurrentBookmark() {
+  if (!state.path) {
+    toast('请先进入一个目录，再收藏');
+    return;
+  }
+  if (state.bookmarks.some((b) => b.path === state.path)) {
+    toast('当前目录已经在收藏夹');
+    return;
+  }
+  state.bookmarks.unshift({
+    path: state.path,
+    name: currentDirName(),
+    scope: state.scope,
+  });
+  state.bookmarks = state.bookmarks.slice(0, 24);
+  saveBookmarks();
+  renderBookmarks();
+  toast('已收藏当前目录');
+}
+
+function removeBookmark(path) {
+  state.bookmarks = state.bookmarks.filter((b) => b.path !== path);
+  saveBookmarks();
+  renderBookmarks();
+}
+
+function trackRecentDir() {
+  if (!state.path) return;
+  const item = { path: state.path, name: currentDirName(), scope: state.scope };
+  state.recentDirs = [item, ...state.recentDirs.filter((r) => r.path !== item.path)].slice(0, 12);
+  saveRecentDirs();
+  renderRecentDirs();
+}
+
+function clearRecentDirs() {
+  state.recentDirs = [];
+  saveRecentDirs();
+  renderRecentDirs();
+  toast('最近访问目录已清空');
+}
+
+function renderBookmarks() {
+  const box = $('#bookmarksList');
+  if (!box) return;
+  if (!state.bookmarks.length) {
+    box.innerHTML = '<div class="browser-empty">还没有收藏目录。进入目录后点“收藏当前”。</div>';
+    return;
+  }
+  box.innerHTML = state.bookmarks.map((b) => `
+    <div class="browser-row" data-bookmark-path="${esc(b.path)}" title="${esc(b.path)}">
+      <span class="bi">★</span>
+      <span class="bn"><b>${esc(b.name || b.path)}</b><small>${esc(b.path)}</small></span>
+      <button class="bx" type="button" data-bookmark-remove="${esc(b.path)}" title="取消收藏">✕</button>
+    </div>`).join('');
+}
+
+function renderRecentDirs() {
+  const box = $('#recentDirsList');
+  if (!box) return;
+  if (!state.recentDirs.length) {
+    box.innerHTML = '<div class="browser-empty">进入过的目录会出现在这里。</div>';
+    return;
+  }
+  box.innerHTML = state.recentDirs.map((r) => `
+    <button class="browser-row" type="button" data-recent-path="${esc(r.path)}" title="${esc(r.path)}">
+      <span class="bi">↺</span>
+      <span class="bn"><b>${esc(r.name || r.path)}</b><small>${esc(r.path)}</small></span>
+    </button>`).join('');
+}
+
+/* ------------------------------ 模块系统 ------------------------------ */
+
+const MODULE_DEFS = [
+  { id: 'net', name: '网络吞吐' },
+  { id: 'appmem', name: '本软件内存' },
+  { id: 'sysmem', name: '系统运行内存' },
+  { id: 'proc', name: '占用运行内存最多的软件' },
+  { id: 'usbstat', name: '外部 U 盘状态' },
+  { id: 'drives', name: '本地磁盘' },
+  { id: 'usbside', name: '外部 U 盘' },
+  { id: 'feed', name: '实时变化' },
+  { id: 'bookmarks', name: '收藏夹' },
+  { id: 'recentdirs', name: '最近访问目录' },
+  { id: 'viz', name: '磁盘总览 / 2D / 3D / 星图' },
+  { id: 'table', name: '文件列表' },
+  { id: 'process', name: '进程内存排行' },
+  { id: 'topdirs', name: '占用空间最大的文件夹' },
+  { id: 'largest', name: '最大文件' },
+  { id: 'types', name: '文件类型排行' },
+  { id: 'recent', name: '最近修改的文件' },
+  { id: 'age', name: '文件年龄分布' },
+  { id: 'size', name: '文件大小分布' },
+  { id: 'empty', name: '空文件夹' },
+  { id: 'old', name: '旧的大文件' },
+  { id: 'junk', name: '临时与缓存文件' },
+  { id: 'capacity', name: '磁盘使用率' },
+  { id: 'index', name: '索引状态' },
+  { id: 'activity', name: '文件监控活动' },
+  { id: 'watch', name: '监控目录状态' },
+  { id: 'tree', name: '目录树' },
+  { id: 'fileinfo', name: '当前目录信息' },
+  { id: 'usbfiles', name: '外部 U 盘文件' },
+];
+const MODULE_STORAGE_KEY = 'fs_module_layout_v1.5.7';
+const BOOKMARKS_KEY = 'fs_bookmarks_v1';
+const RECENT_DIRS_KEY = 'fs_recent_dirs_v1';
+const EDIT_LAYOUT_BTN_HTML = '<svg viewBox="0 0 24 24"><path d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>编辑模块';
+const moduleUI = {
+  initialized: false,
+  edit: false,
+  freeform: false,
+  entries: new Map(),
+  drag: null,
+  layoutDirty: false,
+  contentHeight: 0,
+  lastW: 0,
+  lastH: 0,
+};
+
+function moduleEntry(id) {
+  return moduleUI.entries.get(id) || null;
+}
+
+function moduleEl(id) {
+  const entry = moduleEntry(id);
+  return entry ? entry.el : null;
+}
+
+function moduleAppliedEntries() {
+  return [...moduleUI.entries.values()].filter((e) => e.applied && !e.docked && e.el);
+}
+
+function setupModuleLayout() {
+  if (moduleUI.initialized) return;
+  moduleUI.initialized = true;
+
+  for (const def of MODULE_DEFS) {
+    const el = document.querySelector(`[data-module-id="${def.id}"]`);
+    if (!el) continue;
+    const r = el.getBoundingClientRect();
+    moduleUI.entries.set(def.id, {
+      id: def.id,
+      name: def.name,
+      el,
+      applied: true,
+      docked: false,
+      homeParent: el.parentElement,
+      homeNext: el.nextElementSibling,
+      homeStyle: el.getAttribute('style') || '',
+      rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
+      defaultRect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
+    });
+  }
+  moduleUI.lastW = window.innerWidth;
+  moduleUI.lastH = window.innerHeight;
+  updateWorkspaceHeight();
+
+  const saved = loadModuleLayout();
+  if (saved) applyModuleLayout(saved);
+  updateWorkspaceHeight();
+
+  $('#btnEditModules').addEventListener('click', () => {
+    if (moduleUI.edit) exitModuleEdit();
+    else enterModuleEdit();
+  });
+  $('#btnDoneEdit').addEventListener('click', exitModuleEdit);
+  $('#btnAllModules').addEventListener('click', openAllModules);
+  $('#btnRequestModule').addEventListener('click', openRequestModule);
+  $('#btnResetLayout').addEventListener('click', resetModuleLayout);
+  $('#modalBody').addEventListener('click', onModuleModalClick);
+  window.addEventListener('resize', scaleModulesToViewport);
+  if (window.ResizeObserver) {
+    new ResizeObserver(() => scaleModulesToViewport()).observe($('#moduleLayer'));
+  }
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && moduleUI.edit && !$('#modal').classList.contains('hidden')) {
+      return;
+    }
+    if (e.key === 'Escape' && moduleUI.edit) exitModuleEdit();
+  });
+}
+
+function loadModuleLayout() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(MODULE_STORAGE_KEY) || 'null');
+    if (!raw || !raw.modules) return null;
+    return raw;
+  } catch {
+    return null;
+  }
+}
+
+function saveModuleLayout() {
+  try {
+    const modules = {};
+    for (const entry of moduleUI.entries.values()) {
+      modules[entry.id] = {
+        x: Math.round(entry.rect.x),
+        y: Math.round(entry.rect.y),
+        w: Math.round(entry.rect.w),
+        h: Math.round(entry.rect.h),
+        applied: !!entry.applied,
+        docked: !!entry.docked,
+      };
+    }
+    localStorage.setItem(MODULE_STORAGE_KEY, JSON.stringify({ version: 2, modules }));
+    moduleUI.layoutDirty = false;
+  } catch {}
+}
+
+function applyModuleLayout(saved) {
+  for (const entry of moduleUI.entries.values()) {
+    const m = saved.modules[entry.id];
+    if (!m) continue;
+    if (Number.isFinite(m.w) && Number.isFinite(m.h)) {
+      entry.rect = { x: Number(m.x) || 0, y: Number(m.y) || 0, w: Number(m.w) || entry.rect.w, h: Number(m.h) || entry.rect.h };
+    }
+    entry.applied = m.applied !== false;
+    entry.docked = !!m.docked;
+  }
+  updateWorkspaceHeight();
+  const hasApplied = [...moduleUI.entries.values()].some((e) => e.applied);  if (!hasApplied) {
+    // 全部卸载时仍然保留自由布局，用户可重新从模块仓库应用。
+  }
+  activateFreeform();
+  for (const entry of moduleUI.entries.values()) {
+    if (!entry.applied) {
+      $('#moduleVault').appendChild(entry.el);
+      entry.el.classList.add('module-vaulted');
+      removeModuleEditChrome(entry);
+    } else if (entry.docked) {
+      $('#moduleVault').appendChild(entry.el);
+      entry.el.classList.add('module-vaulted');
+      removeModuleEditChrome(entry);
+    } else {
+      ensureLayerEntry(entry);
+      clampEntryRect(entry);
+      applyEntryRect(entry);
+    }
+  }
+  updateWorkspaceHeight();
+  renderModuleDock();
+}
+
+function activateFreeform() {
+  if (moduleUI.freeform) return;
+  moduleUI.freeform = true;
+  moduleUI.lastW = window.innerWidth;
+  moduleUI.lastH = window.innerHeight;
+  document.body.classList.add('module-freeform');
+  $('#moduleLayer').classList.remove('hidden');
+  for (const entry of moduleUI.entries.values()) {
+    if (entry.applied && !entry.docked) {
+      ensureLayerEntry(entry);
+      clampEntryRect(entry);
+      applyEntryRect(entry);
+    }
+  }
+  updateWorkspaceHeight();
+}
+
+function ensureLayerEntry(entry) {
+  const layer = $('#moduleLayer');
+  if (entry.el.parentElement !== layer) layer.appendChild(entry.el);
+  entry.el.classList.add('module-detached');
+  entry.el.classList.remove('module-vaulted');
+  entry.el.hidden = false;
+}
+
+function applyEntryRect(entry) {
+  const el = entry.el;
+  if (!el) return;
+  el.style.position = 'absolute';
+  el.style.left = entry.rect.x + 'px';
+  el.style.top = entry.rect.y + 'px';
+  el.style.width = entry.rect.w + 'px';
+  el.style.height = entry.rect.h + 'px';
+}
+
+function clampEntryRect(entry) {
+  const minW = entry.id === 'viz' ? 360 : 220;
+  const minH = entry.id === 'viz' ? 220 : 80;
+  const maxW = Math.max(minW, window.innerWidth - 16);
+  const maxH = Math.max(minH, window.innerHeight - 16);
+  const maxY = Math.max(window.innerHeight, moduleUI.contentHeight || 0);
+  entry.rect.w = Math.max(minW, Math.min(maxW, entry.rect.w));
+  entry.rect.h = Math.max(minH, Math.min(maxH, entry.rect.h));
+  entry.rect.x = Math.max(4, Math.min(window.innerWidth - entry.rect.w - 4, entry.rect.x));
+  entry.rect.y = Math.max(4, Math.min(maxY - entry.rect.h - 4, entry.rect.y));
+}
+
+function updateWorkspaceHeight() {
+  let maxBottom = window.innerHeight;
+  for (const entry of moduleUI.entries.values()) {
+    if (!entry.applied || entry.docked) continue;
+    maxBottom = Math.max(maxBottom, entry.rect.y + entry.rect.h + 40);
+  }
+  moduleUI.contentHeight = maxBottom;
+}
+
+function scaleModulesToViewport() {
+  if (!moduleUI.freeform) return;
+  const nw = window.innerWidth;
+  const nh = window.innerHeight;
+  const ow = moduleUI.lastW || nw;
+  const oh = moduleUI.lastH || nh;
+  if (ow === nw && oh === nh) return;
+  const sx = nw / ow;
+  const sy = nh / oh;
+  moduleUI.contentHeight = Math.max(nh, (moduleUI.contentHeight || nh) * sy);
+  for (const entry of moduleUI.entries.values()) {
+    if (!entry.applied || entry.docked) continue;
+    entry.rect.x *= sx;
+    entry.rect.w *= sx;
+    entry.rect.y *= sy;
+    entry.rect.h *= sy;
+    clampEntryRect(entry);
+    applyEntryRect(entry);
+  }
+  moduleUI.lastW = nw;
+  moduleUI.lastH = nh;
+  updateWorkspaceHeight();
+  saveModuleLayout();
+}
+
+function resetModuleLayout() {
+  if (moduleUI.edit) exitModuleEdit();
+  hideSnapPreview();
+  for (const entry of moduleUI.entries.values()) {
+    removeModuleEditChrome(entry);
+    entry.el.classList.remove('module-detached', 'module-vaulted');
+    if (entry.homeStyle) entry.el.setAttribute('style', entry.homeStyle);
+    else entry.el.removeAttribute('style');
+    if (entry.homeParent) {
+      const next = entry.homeNext && entry.homeNext.parentElement === entry.homeParent
+        ? entry.homeNext
+        : null;
+      entry.homeParent.insertBefore(entry.el, next);
+    }
+    entry.applied = true;
+    entry.docked = false;
+  }
+  moduleUI.edit = false;
+  moduleUI.freeform = false;
+  moduleUI.contentHeight = 0;
+  document.body.classList.remove('module-freeform', 'module-edit-mode');
+  $('#moduleLayer').classList.add('hidden');
+  $('#moduleEditBar').classList.add('hidden');
+  $('#moduleDock').classList.add('hidden');
+  $('#btnEditModules').innerHTML = EDIT_LAYOUT_BTN_HTML;
+  try { localStorage.removeItem(MODULE_STORAGE_KEY); } catch {}
+  requestAnimationFrame(() => {
+    renderChart();
+    renderTable();
+  });
+  toast('已恢复默认布局');
+}
+
+function layerScroll() {
+  const layer = $('#moduleLayer');
+  return { x: layer ? layer.scrollLeft : 0, y: layer ? layer.scrollTop : 0 };
+}
+
+function enterModuleEdit() {
+  if (moduleUI.edit) return;
+  if (!moduleUI.freeform) {
+    for (const entry of moduleUI.entries.values()) {
+      const r = entry.el.getBoundingClientRect();
+      entry.rect = { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) };
+      entry.defaultRect = { ...entry.rect };
+    }
+    updateWorkspaceHeight();
+    activateFreeform();
+    for (const entry of moduleUI.entries.values()) {
+      if (!entry.applied) {
+        $('#moduleVault').appendChild(entry.el);
+      } else if (entry.docked) {
+        $('#moduleVault').appendChild(entry.el);
+      } else {
+        ensureLayerEntry(entry);
+        clampEntryRect(entry);
+        applyEntryRect(entry);
+      }
+    }
+  }
+  moduleUI.edit = true;
+  moduleUI.lastW = window.innerWidth;
+  moduleUI.lastH = window.innerHeight;
+  document.body.classList.add('module-edit-mode');
+  $('#moduleEditBar').classList.remove('hidden');
+  $('#btnEditModules').innerHTML = '完成模块编辑';
+  for (const entry of moduleUI.entries.values()) addModuleEditChrome(entry);
+  renderModuleDock();
+  saveModuleLayout();
+}
+
+function exitModuleEdit() {
+  if (!moduleUI.edit) return;
+  moduleUI.edit = false;
+  document.body.classList.remove('module-edit-mode');
+  $('#moduleEditBar').classList.add('hidden');
+  if (!moduleUI.entries.size || ![...moduleUI.entries.values()].some((e) => e.docked)) {
+    $('#moduleDock').classList.add('hidden');
+  }
+  $('#btnEditModules').innerHTML = EDIT_LAYOUT_BTN_HTML;
+  hideSnapPreview();
+  for (const entry of moduleUI.entries.values()) removeModuleEditChrome(entry);
+  updateWorkspaceHeight();
+  if (moduleUI.freeform) saveModuleLayout();
+}
+
+function addModuleEditChrome(entry) {
+  if (!entry.applied || entry.docked) return;
+  const el = entry.el;
+  if (el.querySelector(':scope > .module-edit-overlay')) return;
+  const overlay = document.createElement('div');
+  overlay.className = 'module-edit-overlay';
+  overlay.innerHTML = `<span class="module-edit-name">${esc(entry.name)}</span><span class="module-edit-size"></span>`;
+  overlay.addEventListener('pointerdown', (e) => beginEntryDrag(entry, e, 'move'));
+  el.appendChild(overlay);
+  const handle = document.createElement('div');
+  handle.className = 'module-resize-handle';
+  handle.title = '拖动缩放';
+  handle.addEventListener('pointerdown', (e) => beginEntryDrag(entry, e, 'resize'));
+  el.appendChild(handle);
+  updateEntryChrome(entry);
+}
+
+function removeModuleEditChrome(entry) {
+  const el = entry.el;
+  if (!el) return;
+  el.querySelectorAll(':scope > .module-edit-overlay, :scope > .module-resize-handle').forEach((n) => n.remove());
+}
+
+function updateEntryChrome(entry) {
+  const size = entry.el && entry.el.querySelector(':scope > .module-edit-overlay .module-edit-size');
+  if (size) size.textContent = `${Math.round(entry.rect.w)} × ${Math.round(entry.rect.h)}`;
+}
+
+function beginEntryDrag(entry, e, mode) {
+  if (!moduleUI.edit || !entry.applied || entry.docked) return;
+  if (e.button !== undefined && e.button !== 0) return;
+  e.preventDefault();
+  e.stopPropagation();
+  hideSnapPreview();
+  const sc = layerScroll();
+  const startX = e.clientX + sc.x;
+  const startY = e.clientY + sc.y;
+  const orig = { ...entry.rect };
+  moduleUI.drag = { entry, mode, startX, startY, orig, pointerId: e.pointerId };
+  entry.el.classList.add('dragging');
+  document.addEventListener('pointermove', onModulePointerMove);
+  document.addEventListener('pointerup', onModulePointerUp, { once: true });
+  document.addEventListener('pointercancel', onModulePointerUp, { once: true });
+}
+
+function onModulePointerMove(e) {
+  const drag = moduleUI.drag;
+  if (!drag) return;
+  const { entry, mode, startX, startY, orig } = drag;
+  if (mode === 'resize') {
+    const rs = layerScroll();
+    entry.rect.w = Math.max(entry.id === 'viz' ? 360 : 220, orig.w + (e.clientX + rs.x) - startX);
+    entry.rect.h = Math.max(entry.id === 'viz' ? 220 : 110, orig.h + (e.clientY + rs.y) - startY);
+    clampEntryRect(entry);
+    applyEntryRect(entry);
+    updateWorkspaceHeight();
+    updateEntryChrome(entry);
+    return;
+  }
+  const sc = layerScroll();
+  let x = orig.x + (e.clientX + sc.x) - startX;
+  let y = orig.y + (e.clientY + sc.y) - startY;
+  entry.rect.x = x;
+  entry.rect.y = y;
+  clampEntryRect(entry);
+  applyEntryRect(entry);
+  updateEntryChrome(entry);
+  const snap = findModuleSnap(entry);
+  if (snap) showSnapPreview(snap);
+  else hideSnapPreview();
+  drag.snap = snap;
+}
+
+function onModulePointerUp() {
+  const drag = moduleUI.drag;
+  if (!drag) return;
+  const { entry } = drag;
+  entry.el.classList.remove('dragging');
+  if (drag.mode === 'move' && drag.snap) {
+    entry.rect.x = drag.snap.x;
+    entry.rect.y = drag.snap.y;
+    clampEntryRect(entry);
+    applyEntryRect(entry);
+  }
+  hideSnapPreview();
+  moduleUI.drag = null;
+  document.removeEventListener('pointermove', onModulePointerMove);
+  updateWorkspaceHeight();
+  saveModuleLayout();
+  updateEntryChrome(entry);
+}
+
+function findModuleSnap(entry) {
+  const SNAP = 16;
+  const r = entry.rect;
+  let bestX = null;
+  let bestY = null;
+  const considerX = (value, target) => {
+    const d = Math.abs(r.x - value);
+    if (d <= SNAP && (!bestX || d < bestX.d)) bestX = { value, d, target };
+  };
+  const considerY = (value, target) => {
+    const d = Math.abs(r.y - value);
+    if (d <= SNAP && (!bestY || d < bestY.d)) bestY = { value, d, target };
+  };
+  for (const other of moduleAppliedEntries()) {
+    if (other === entry || other.docked) continue;
+    const o = other.rect;
+    // 右边贴左边、左边贴右边
+    considerX(o.x - r.w, other);
+    considerX(o.x + o.w, other);
+    // 左/右边缘对齐
+    considerX(o.x, other);
+    considerX(o.x + o.w - r.w, other);
+    // 下边贴上边、上边贴下边
+    considerY(o.y - r.h, other);
+    considerY(o.y + o.h, other);
+    considerY(o.y, other);
+    considerY(o.y + o.h - r.h, other);
+  }
+  const vw = window.innerWidth;
+  const vh = Math.max(window.innerHeight, moduleUI.contentHeight || 0);
+  considerX(4, null);
+  considerX(vw - r.w - 4, null);
+  considerY(4, null);
+  considerY(vh - r.h - 4, null);
+  if (!bestX && !bestY) return null;
+  return {
+    x: bestX ? bestX.value : r.x,
+    y: bestY ? bestY.value : r.y,
+    w: r.w,
+    h: r.h,
+  };
+}
+
+function showSnapPreview(rect) {
+  const el = $('#snapPreview');
+  const sc = layerScroll();
+  el.classList.remove('hidden');
+  el.style.left = Math.round(rect.x - sc.x) + 'px';
+  el.style.top = Math.round(rect.y - sc.y) + 'px';
+  el.style.width = Math.round(rect.w) + 'px';
+  el.style.height = Math.round(rect.h) + 'px';
+}
+
+function hideSnapPreview() {
+  $('#snapPreview').classList.add('hidden');
+}
+
+function beginDockDrag(entry, e) {
+  if (!entry.applied || !entry.docked) return;
+  e.preventDefault();
+  e.stopPropagation();
+  entry.docked = false;
+  ensureLayerEntry(entry);
+  entry.rect.w = entry.rect.w || entry.defaultRect.w;
+  entry.rect.h = entry.rect.h || entry.defaultRect.h;
+  const sc = layerScroll();
+  entry.rect.x = Math.max(8, e.clientX + sc.x - entry.rect.w / 2);
+  entry.rect.y = Math.max(8, e.clientY + sc.y - 28);
+  clampEntryRect(entry);
+  applyEntryRect(entry);
+  addModuleEditChrome(entry);
+  if (!moduleUI.edit) enterModuleEdit();
+  moduleUI.drag = {
+    entry,
+    mode: 'move',
+    startX: e.clientX,
+    startY: e.clientY,
+    orig: { ...entry.rect },
+    fromDock: true,
+  };
+  entry.el.classList.add('dragging');
+  renderModuleDock();
+  document.addEventListener('pointermove', onModulePointerMove);
+  document.addEventListener('pointerup', onDockDrop, { once: true });
+  document.addEventListener('pointercancel', onDockDrop, { once: true });
+}
+
+function onDockDrop(e) {
+  const drag = moduleUI.drag;
+  document.removeEventListener('pointermove', onModulePointerMove);
+  hideSnapPreview();
+  if (!drag) return;
+  const entry = drag.entry;
+  entry.el.classList.remove('dragging');
+  const dockRect = $('#moduleDock').getBoundingClientRect();
+  const overDock = e.clientX >= dockRect.left && e.clientX <= dockRect.right && e.clientY >= dockRect.top && e.clientY <= dockRect.bottom;
+  if (overDock || !moduleUI.edit) {
+    entry.docked = true;
+    $('#moduleVault').appendChild(entry.el);
+    entry.el.classList.add('module-vaulted');
+    removeModuleEditChrome(entry);
+  } else {
+    entry.docked = false;
+    if (drag.snap) {
+      entry.rect.x = drag.snap.x;
+      entry.rect.y = drag.snap.y;
+    }
+    clampEntryRect(entry);
+    applyEntryRect(entry);
+  }
+  moduleUI.drag = null;
+  updateWorkspaceHeight();
+  saveModuleLayout();
+  renderModuleDock();
+}
+
+function renderModuleDock() {
+  const dock = $('#moduleDock');
+  if (!dock) return;
+  const docked = [...moduleUI.entries.values()].filter((e) => e.applied && e.docked);
+  const grid = $('#moduleDockGrid');
+  if (!grid) return;
+  if (!moduleUI.edit && !docked.length) {
+    dock.classList.add('hidden');
+    return;
+  }
+  dock.classList.remove('hidden');
+  if (!docked.length) {
+    dock.classList.add('empty');
+    grid.innerHTML = '';
+    return;
+  }
+  dock.classList.remove('empty');
+  grid.innerHTML = docked.map((entry) => `
+    <div class="module-dock-card" data-module-dock="${esc(entry.id)}" title="拖出虚线框放置：${esc(entry.name)}">
+      <div class="module-dock-thumb">${modulePreviewHtml(entry, true)}</div>
+      <div class="module-dock-meta"><b>${esc(entry.name)}</b><span>待放置 · 拖动</span></div>
+    </div>`).join('');
+  grid.querySelectorAll('[data-module-dock]').forEach((card) => {
+    const entry = moduleEntry(card.dataset.moduleDock);
+    if (!entry) return;
+    card.addEventListener('pointerdown', (e) => beginDockDrag(entry, e));
+  });
+}
+
+function modulePreviewHtml(entry, small = false) {
+  const rect = entry.rect || entry.defaultRect;
+  const clone = entry.el.cloneNode(true);
+  clone.removeAttribute('id');
+  clone.querySelectorAll('[id]').forEach((n) => n.removeAttribute('id'));
+  clone.querySelectorAll('.module-edit-overlay, .module-resize-handle').forEach((n) => n.remove());
+  clone.classList.remove('module-detached', 'dragging', 'hidden', 'module-vaulted');
+  clone.classList.add('module-preview-clone');
+  clone.style.left = '0px';
+  clone.style.top = '0px';
+  clone.style.right = 'auto';
+  clone.style.bottom = 'auto';
+  clone.style.width = Math.max(120, Math.round(rect.w)) + 'px';
+  clone.style.height = Math.max(70, Math.round(rect.h)) + 'px';
+  clone.querySelectorAll('.file-table tbody tr').forEach((tr, i) => { if (i > 16) tr.remove(); });
+  clone.querySelectorAll('.proc-list > *').forEach((n, i) => { if (i > 8) n.remove(); });
+  clone.querySelectorAll('.feed > *').forEach((n, i) => { if (i > 8) n.remove(); });
+  if (small) clone.style.transform = 'scale(0.2)';
+  return `<div class="module-preview-shell" data-preview-w="${rect.w}" data-preview-h="${rect.h}">${clone.outerHTML}</div>`;
+}
+
+function preparePreviewCanvases() {
+  requestAnimationFrame(() => {
+    $$('.module-preview-shell').forEach((shell) => {
+      const source = shell.dataset.moduleSource;
+      if (!source) return;
+      const entry = moduleEntry(source);
+      const clone = shell.querySelector('.module-preview-clone');
+      if (!entry || !clone) return;
+      const srcCanvases = entry.el.querySelectorAll('canvas');
+      const dstCanvases = clone.querySelectorAll('canvas');
+      srcCanvases.forEach((src, i) => {
+        const dst = dstCanvases[i];
+        if (!dst || !src.width || !src.height) return;
+        dst.width = src.width;
+        dst.height = src.height;
+        try { dst.getContext('2d').drawImage(src, 0, 0); } catch {}
+      });
+      const shellRect = shell.getBoundingClientRect();
+      const scale = Math.min(
+        shellRect.width / Math.max(1, Number(shell.dataset.previewW)),
+        shellRect.height / Math.max(1, Number(shell.dataset.previewH))
+      );
+      clone.style.transform = `scale(${Math.max(0.05, scale)})`;
+    });
+  });
+}
+
+function openAllModules() {
+  if (!moduleUI.freeform) {
+    enterModuleEdit();
+  }
+  const unapplied = [...moduleUI.entries.values()].filter((e) => !e.applied);
+  const cards = [...moduleUI.entries.values()].map((entry) => {
+    const applied = entry.applied;
+    const status = applied ? 'applied' : 'unapplied';
+    return `
+      <div class="module-gallery-card ${applied ? '' : 'packed'}" data-module-card="${esc(entry.id)}">
+        <div class="module-thumb" data-module-preview="${esc(entry.id)}">${modulePreviewHtml(entry)}${applied ? '' : '<span class="module-pack-tag">压缩包</span>'}</div>
+        <div class="module-gallery-meta">
+          <span class="module-gallery-name">${esc(entry.name)}</span>
+          <button type="button" class="module-status ${status}" data-module-status="${esc(entry.id)}">${applied ? '已应用' : '应用'}</button>
+        </div>
+      </div>`;
+  }).join('');
+  const folder = `
+    <div class="module-pack-folder">
+      <h3>模块仓库 / 压缩包</h3>
+      <p>${unapplied.length ? '已卸载或未应用的模块以压缩包形式存放：' + unapplied.map((e) => esc(e.name)).join('、') : '当前所有带标题模块都已应用，暂无压缩包。'}</p>
+    </div>`;
+  openModal(
+    '所有模块',
+    '点击状态块应用或卸载模块；卸载后模块会压缩并放回模块仓库',
+    `<p class="module-gallery-note">截图来自当前软件的真实面板。已应用状态块为绿色，鼠标移上去会变红显示“卸载”。</p>
+     <div class="module-gallery">${cards}</div>${folder}`,
+    'module-gallery'
+  );
+  preparePreviewCanvases();
+  $$('#modalBody [data-module-preview]').forEach((thumb) => {
+    const entry = moduleEntry(thumb.dataset.modulePreview);
+    const shell = thumb.querySelector('.module-preview-shell');
+    if (shell && entry) shell.dataset.moduleSource = entry.id;
+  });
+  $$('#modalBody [data-module-status]').forEach((btn) => {
+    const entry = moduleEntry(btn.dataset.moduleStatus);
+    if (!entry || !entry.applied) return;
+    btn.addEventListener('mouseenter', () => { btn.textContent = '卸载'; });
+    btn.addEventListener('mouseleave', () => { btn.textContent = '已应用'; });
+  });
+  preparePreviewCanvases();
+}
+
+function onModuleModalClick(e) {
+  const status = e.target.closest('[data-module-status]');
+  if (status) {
+    const entry = moduleEntry(status.dataset.moduleStatus);
+    if (!entry) return;
+    if (entry.applied) openUninstallConfirm(entry);
+    else applyModule(entry);
+    return;
+  }
+  const applyAll = e.target.closest('[data-module-apply]');
+  if (applyAll) {
+    const entry = moduleEntry(applyAll.dataset.moduleApply);
+    if (entry) applyModule(entry);
+    return;
+  }
+  const confirmYes = e.target.closest('[data-module-uninstall-yes]');
+  if (confirmYes) {
+    const entry = moduleEntry(confirmYes.dataset.moduleUninstallYes);
+    if (entry) {
+      uninstallModule(entry);
+      closeModal();
+      openAllModules();
+    }
+    return;
+  }
+  const confirmNo = e.target.closest('[data-module-uninstall-no]');
+  if (confirmNo) {
+    openAllModules();
+  }
+}
+
+function openUninstallConfirm(entry) {
+  openModal(
+    '卸载模块',
+    '模块会被压缩并放回模块仓库',
+    `<div class="confirm-module">
+      <p>确定要卸载 <b>${esc(entry.name)}</b> 吗？<br>卸载后它会从界面移除，以压缩包状态保存在模块仓库；需要时可以再次应用。</p>
+      <div class="confirm-module-actions">
+        <button type="button" class="danger" data-module-uninstall-yes="${esc(entry.id)}">是，卸载</button>
+        <button type="button" data-module-uninstall-no="${esc(entry.id)}">否，返回</button>
+      </div>
+    </div>`,
+    'module-confirm'
+  );
+}
+
+function applyModule(entry) {
+  entry.applied = true;
+  entry.docked = true;
+  $('#moduleVault').appendChild(entry.el);
+  entry.el.classList.add('module-vaulted');
+  removeModuleEditChrome(entry);
+  if (!moduleUI.freeform) activateFreeform();
+  moduleUI.edit = true;
+  moduleUI.lastW = window.innerWidth;
+  moduleUI.lastH = window.innerHeight;
+  document.body.classList.add('module-edit-mode');
+  $('#moduleEditBar').classList.remove('hidden');
+  $('#moduleDock').classList.remove('hidden');
+  $('#btnEditModules').innerHTML = '完成模块编辑';
+  renderModuleDock();
+  saveModuleLayout();
+  toast(`${entry.name} 已装入虚线框，拖出后放置`);
+  openAllModules();
+}
+
+function uninstallModule(entry) {
+  entry.applied = false;
+  entry.docked = false;
+  removeModuleEditChrome(entry);
+  $('#moduleVault').appendChild(entry.el);
+  entry.el.classList.add('module-vaulted');
+  renderModuleDock();
+  saveModuleLayout();
+  toast(`${entry.name} 已卸载并放回模块仓库`);
+}
+
+function openRequestModule() {
+  openModal(
+    '没有想要的模块？',
+    '描述越详细，越容易被理解',
+    `<div class="request-module-card">
+      <p>没有想要的模块？直接说出来，描述越详细越好<br>
+      （<a href="https://github.com/afegar/FileScope" target="_blank" rel="noopener">https://github.com/afegar/FileScope</a>）<br>
+      不过，作者可能很久才会更新，甚至可能一直不更新。</p>
+    </div>`,
+    'request-module'
+  );
+}
+
 
 function init() {
   chart.canvas = $('#treemap');
@@ -163,6 +1019,7 @@ function init() {
   chart.ctx = chart.canvas.getContext('2d');
 
   SoundFX.init();
+  loadFileBrowserState();
   bindUI();
   setupChart();
   setup3D();
@@ -172,8 +1029,15 @@ function init() {
   setupAiNotice();
   bindTelemetry();
   setupHints();
+  setupModuleLayout();
   refreshMemory();
   setInterval(refreshMemory, 3000);
+  loadTopDirs();
+  setInterval(loadTopDirs, 12000);
+  loadRankPanels();
+  setInterval(loadRankPanels, 15000);
+  loadInsights();
+  setInterval(loadInsights, 20000);
   runBoot();
 
   const savedMode = localStorage.getItem('fs_view_mode') || (localStorage.getItem('fs_view3d') === '1' ? '3d' : '2d');
@@ -265,6 +1129,75 @@ function bindUI() {
     if (!tr || !tr.dataset.path) return;
     e.preventDefault();
     revealPath(tr.dataset.path);
+  });
+
+  $('#topDirsList').addEventListener('click', (e) => {
+    const row = e.target.closest('[data-dir-path]');
+    if (!row) return;
+    const letter = String(row.dataset.drive || '').toUpperCase();
+    const usb = (state.status && state.status.drives || []).some((d) => d.letter === letter && d.removable);
+    state.scope = usb ? 'usb' : 'local';
+    updateScopeTabs();
+    loadDir(row.dataset.dirPath);
+  });
+
+  const bindFileRank = (selector) => {
+    const box = $(selector);
+    if (!box) return;
+    box.addEventListener('click', (e) => {
+      const row = e.target.closest('[data-file-path]');
+      if (!row) return;
+      openFileDetail({
+        name: row.dataset.name || '',
+        path: row.dataset.filePath,
+        size: Number(row.dataset.size) || 0,
+        mtime: Number(row.dataset.mtime) || 0,
+      });
+    });
+  };
+  bindFileRank('#largestList');
+  bindFileRank('#recentList');
+  bindFileRank('#oldList');
+  $('#emptyList').addEventListener('click', (e) => {
+    const row = e.target.closest('[data-dir-path]');
+    if (!row) return;
+    const letter = String(row.dataset.drive || '').toUpperCase();
+    const usb = (state.status && state.status.drives || []).some((d) => d.letter === letter && d.removable);
+    state.scope = usb ? 'usb' : 'local';
+    updateScopeTabs();
+    loadDir(row.dataset.dirPath);
+  });
+  $('#typesRankList').addEventListener('click', () => openTypes());
+  $('#capacityList').addEventListener('click', (e) => {
+    const row = e.target.closest('[data-drive-letter]');
+    if (!row) return;
+    const letter = row.dataset.driveLetter;
+    const drive = (state.status && state.status.drives || []).find((d) => d.letter === letter);
+    if (!drive) return;
+    state.scope = drive.removable ? 'usb' : 'local';
+    updateScopeTabs();
+    loadDir(drive.root);
+  });
+
+  $('#btnBookmarkCurrent').addEventListener('click', addCurrentBookmark);
+  $('#btnClearRecentDirs').addEventListener('click', clearRecentDirs);
+  $('#bookmarksList').addEventListener('click', (e) => {
+    const remove = e.target.closest('[data-bookmark-remove]');
+    if (remove) {
+      e.stopPropagation();
+      removeBookmark(remove.dataset.bookmarkRemove);
+      return;
+    }
+    const row = e.target.closest('[data-bookmark-path]');
+    if (row) loadDir(row.dataset.bookmarkPath);
+  });
+  $('#recentDirsList').addEventListener('click', (e) => {
+    const row = e.target.closest('[data-recent-path]');
+    if (row) loadDir(row.dataset.recentPath);
+  });
+  $('#treeList').addEventListener('click', (e) => {
+    const row = e.target.closest('[data-tree-path]');
+    if (row) loadDir(row.dataset.treePath);
   });
 
   const bindReveal = (selector, getItem) => {
@@ -432,6 +1365,7 @@ function connectSSE() {
   es.addEventListener('changes', (e) => {
     try {
       pushFeed(JSON.parse(e.data));
+      renderMonitorActivity();
     } catch {}
   });
   es.addEventListener('invalidate', (e) => {
@@ -545,6 +1479,10 @@ function applyStatus(s) {
   renderScanStrip(s);
   if (s.network) renderNetwork(s.network);
   if (s.processes) renderProcesses(s.processes);
+  renderCapacity(s);
+  renderIndexStatus(s);
+  renderMonitorActivity();
+  renderWatchStatus(s);
 
   const scanningDrive = s.drives.find((d) => d.state === 'scanning');
   if (s.scanning) {
@@ -1168,6 +2106,7 @@ async function loadDir(p, opts = {}) {
     if (previousPath !== data.path) resetChartZoom(false);
     hideSearch();
     render();
+    if (!data.overview) trackRecentDir();
     if (!opts.silent) {
       document.querySelector('.table-scroll').scrollTop = 0;
     }
@@ -1176,12 +2115,289 @@ async function loadDir(p, opts = {}) {
   }
 }
 
+let topDirsToken = 0;
+async function loadTopDirs() {
+  const box = $('#topDirsList');
+  if (!box) return;
+  const token = ++topDirsToken;
+  try {
+    const res = await fetch('/api/top-dirs?limit=10', { cache: 'no-store' });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (token !== topDirsToken) return;
+    const dirs = Array.isArray(data.dirs) ? data.dirs : [];
+    const note = $('#topDirsNote');
+    if (note) note.textContent = dirs.length ? `Top ${dirs.length} · 实时` : '统计中';
+    if (!dirs.length) {
+      box.innerHTML = '<div class="topdirs-empty">正在统计目录大小…</div>';
+      return;
+    }
+    box.innerHTML = dirs.map((d, i) => {
+      const color = driveColor(d.drive);
+      return `<button class="topdir-row" type="button" data-dir-path="${esc(d.path)}" data-drive="${esc(d.drive || '')}" title="${esc(d.path)}">
+        <span class="topdir-rank">${String(i + 1).padStart(2, '0')}</span>
+        <span class="topdir-name"><b style="color:${color}">${esc(d.name || d.path)}</b><small>${esc(d.path)}</small></span>
+        <span class="topdir-size">${fmtBytes(d.size)}</span>
+      </button>`;
+    }).join('');
+  } catch {}
+}
+
+function rankEmpty(selector, text) {
+  const box = $(selector);
+  if (box) box.innerHTML = `<div class="rank-empty">${esc(text)}</div>`;
+}
+
+function rankRows(items, renderer) {
+  return items.map((item, i) => renderer(item, i)).join('');
+}
+
+async function loadRankPanels() {
+  try {
+    const [largest, types, recent] = await Promise.all([
+      fetch('/api/top?limit=8', { cache: 'no-store' }).then((r) => r.ok ? r.json() : null),
+      fetch('/api/types?limit=8', { cache: 'no-store' }).then((r) => r.ok ? r.json() : null),
+      fetch('/api/recent-files?limit=8', { cache: 'no-store' }).then((r) => r.ok ? r.json() : null),
+    ]);
+    if (largest && Array.isArray(largest.files)) {
+      const files = largest.files.slice(0, 8);
+      const note = $('#largestNote');
+      if (note) note.textContent = `Top ${files.length}`;
+      const box = $('#largestList');
+      if (box) box.innerHTML = files.length ? rankRows(files, (f, i) => `
+        <button class="rank-row" type="button" data-file-path="${esc(f.path)}" data-name="${esc(f.name)}" data-size="${f.size || 0}" data-mtime="${f.mtime || 0}" title="${esc(f.path)}">
+          <span class="rank-index">${String(i + 1).padStart(2, '0')}</span>
+          <span class="rank-main"><b>${esc(f.name)}</b><small>${esc(f.path)}</small></span>
+          <span class="rank-value">${fmtBytes(f.size)}</span>
+        </button>`) : '<div class="rank-empty">暂无大文件数据</div>';
+    }
+    if (types && Array.isArray(types.types)) {
+      const list = types.types.slice(0, 8);
+      const note = $('#typesNote');
+      if (note) note.textContent = `${fmtNum(types.typeCount)} 种 · 按大小`;
+      const box = $('#typesRankList');
+      if (box) box.innerHTML = list.length ? rankRows(list, (t, i) => {
+        const color = driveColor('T' + (t.ext || 'x'));
+        return `<button class="rank-row" type="button" title="点击查看全部文件类型">
+          <span class="rank-index">${String(i + 1).padStart(2, '0')}</span>
+          <span class="rank-main"><b style="color:${color}">${esc(t.ext === '无扩展名' ? '无扩展名' : '.' + t.ext)}</b><small>${fmtNum(t.files)} 个文件</small></span>
+          <span class="rank-value">${fmtBytes(t.bytes)}</span>
+        </button>`;
+      }) : '<div class="rank-empty">暂无文件类型数据</div>';
+    }
+    if (recent && Array.isArray(recent.files)) {
+      const files = recent.files.slice(0, 8);
+      const note = $('#recentNote');
+      if (note) note.textContent = `最近 ${files.length} 个`;
+      const box = $('#recentList');
+      if (box) box.innerHTML = files.length ? rankRows(files, (f, i) => `
+        <button class="rank-row" type="button" data-file-path="${esc(f.path)}" data-name="${esc(f.name)}" data-size="${f.size || 0}" data-mtime="${f.mtime || 0}" title="${esc(f.path)}">
+          <span class="rank-index">${String(i + 1).padStart(2, '0')}</span>
+          <span class="rank-main"><b>${esc(f.name)}</b><small>${fmtDateTime(f.mtime)} · ${esc(f.path)}</small></span>
+          <span class="rank-value">${fmtBytes(f.size)}</span>
+        </button>`) : '<div class="rank-empty">暂无最近修改数据</div>';
+    }
+  } catch (err) {
+    console.warn('rank panels failed', err && (err.stack || err.message) || String(err));
+  }
+}
+
+async function loadInsights() {
+  try {
+    const res = await fetch('/api/insights', { cache: 'no-store' });
+    if (!res.ok) return;
+    const data = await res.json();
+    renderDistribution('#ageList', data.age, '#ageNote');
+    renderDistribution('#sizeList', data.sizes, '#sizeNote');
+    const empty = Array.isArray(data.emptyDirs) ? data.emptyDirs : [];
+    const emptyNote = $('#emptyNote');
+    if (emptyNote) emptyNote.textContent = empty.length ? `${empty.length} 个` : '暂无';
+    const emptyBox = $('#emptyList');
+    if (emptyBox) emptyBox.innerHTML = empty.length ? empty.map((d, i) => `
+      <button class="rank-row" type="button" data-dir-path="${esc(d.path)}" data-drive="${esc(d.drive || '')}" title="${esc(d.path)}">
+        <span class="rank-index">${String(i + 1).padStart(2, '0')}</span>
+        <span class="rank-main"><b>${esc(d.name || d.path)}</b><small>${esc(d.path)}</small></span>
+        <span class="rank-value">空</span>
+      </button>`).join('') : '<div class="rank-empty">未发现空文件夹</div>';
+
+    const old = Array.isArray(data.oldLarge) ? data.oldLarge : [];
+    const oldNote = $('#oldNote');
+    if (oldNote) oldNote.textContent = old.length ? `${old.length} 个` : '暂无';
+    const oldBox = $('#oldList');
+    if (oldBox) oldBox.innerHTML = old.length ? old.map((f, i) => `
+      <button class="rank-row" type="button" data-file-path="${esc(f.path)}" data-name="${esc(f.name)}" data-size="${f.size || 0}" data-mtime="${f.mtime || 0}" title="${esc(f.path)}">
+        <span class="rank-index">${String(i + 1).padStart(2, '0')}</span>
+        <span class="rank-main"><b>${esc(f.name)}</b><small>${fmtDateTime(f.mtime)} · ${esc(f.path)}</small></span>
+        <span class="rank-value">${fmtBytes(f.size)}</span>
+      </button>`).join('') : '<div class="rank-empty">暂无超过 1 年的大文件</div>';
+
+    const junk = data.junk || { files: 0, bytes: 0, kinds: [], top: [] };
+    const junkNote = $('#junkNote');
+    if (junkNote) junkNote.textContent = junk.files ? `${fmtNum(junk.files)} 个` : '暂无';
+    const kindLabels = { temp: '临时', cache: '缓存', log: '日志', backup: '备份/转储' };
+    const junkBox = $('#junkList');
+    if (junkBox) {
+      if (!junk.files) {
+        junkBox.innerHTML = '<div class="rank-empty">未发现明显的临时/缓存文件</div>';
+      } else {
+        const max = Math.max(1, ...(junk.kinds || []).map((k) => k.bytes));
+        junkBox.innerHTML = `<div class="junk-total"><b>${fmtBytes(junk.bytes)}</b><span>${fmtNum(junk.files)} 个文件 · 只读统计，不会自动删除</span></div>
+          <div class="junk-kinds">${(junk.kinds || []).map((k) => `<span class="junk-kind">${esc(kindLabels[k.kind] || k.kind)} <b>${fmtBytes(k.bytes)}</b></span>`).join('')}</div>
+          <div class="dist-list">${(junk.kinds || []).map((k) => `<div class="dist-row"><span class="dist-label">${esc(kindLabels[k.kind] || k.kind)}</span><div class="dist-track"><i style="width:${(k.bytes / max * 100).toFixed(1)}%"></i></div><span class="dist-value">${fmtBytes(k.bytes)}</span></div>`).join('')}</div>`;
+      }
+    }
+  } catch {}
+}
+
+function renderDistribution(selector, rows, noteSelector) {
+  const box = $(selector);
+  if (!box || !Array.isArray(rows)) return;
+  const total = rows.reduce((s, r) => s + (Number(r.bytes) || 0), 0);
+  const max = Math.max(1, ...rows.map((r) => Number(r.bytes) || 0));
+  const note = $(noteSelector);
+  if (note) note.textContent = total ? `合计 ${fmtBytes(total)}` : '暂无数据';
+  box.innerHTML = rows.map((r) => `<div class="dist-row">
+    <span class="dist-label">${esc(r.label)}</span>
+    <div class="dist-track"><i style="width:${((Number(r.bytes) || 0) / max * 100).toFixed(1)}%"></i></div>
+    <span class="dist-value">${fmtBytes(r.bytes || 0)} · ${fmtNum(r.files || 0)}</span>
+  </div>`).join('');
+}
+
+function renderCapacity(s) {
+  const box = $('#capacityList');
+  if (!box || !s) return;  const drives = (s.drives || []).filter((d) => !d.removable);
+  const note = $('#capacityNote');
+  if (note) note.textContent = `${drives.length} 个本地磁盘`;
+  if (!drives.length) {
+    box.innerHTML = '<div class="rank-empty">未检测到本地磁盘</div>';
+    return;
+  }
+  box.innerHTML = drives.map((d) => {
+    const total = Number(d.total) || 0;
+    const used = total ? Math.max(0, total - (Number(d.free) || 0)) : 0;
+    const pct = total ? Math.min(100, (used / total) * 100) : 0;
+    return `<div class="capacity-row" data-drive-letter="${esc(d.letter)}" title="点击进入 ${esc(d.root)}">
+      <div class="capacity-top"><b>${esc(d.letter)}</b><span>${fmtBytes(used)} / ${total ? fmtBytes(total) : '—'} · ${pct.toFixed(1)}%</span></div>
+      <div class="capacity-bar ${pct > 88 ? 'warn' : ''}"><i style="width:${pct.toFixed(1)}%"></i></div>
+    </div>`;
+  }).join('');
+}
+
+function renderIndexStatus(s) {
+  const box = $('#indexGrid');
+  if (!box || !s) return;
+  const note = $('#indexNote');
+  if (note) note.textContent = s.scanning ? '正在扫描' : '实时监控';
+  const active = (s.drives || []).find((d) => d.state === 'scanning');
+  const elapsed = Math.max(0, Math.round((Date.now() - (s.startedAt || Date.now())) / 1000));
+  box.innerHTML = `
+    <div class="index-cell"><b>${fmtNum(s.totals.files)}</b><span>文件数</span></div>
+    <div class="index-cell"><b>${fmtNum(s.totals.dirs)}</b><span>文件夹数</span></div>
+    <div class="index-cell"><b>${fmtBytes(s.totals.bytes)}</b><span>已索引大小</span></div>
+    <div class="index-cell"><b>${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, '0')}</b><span>运行时间</span></div>
+    <div class="index-cell wide"><span>当前状态</span><b>${s.scanning ? '扫描中' : '实时监控'}${active ? ' · ' + esc(active.letter) : ''}</b><span>${active ? esc(active.currentDir || '') : '索引已完成'}</span></div>`;
+}
+
+function renderMonitorActivity() {
+  const box = $('#activitySummary');
+  if (!box) return;
+  const feed = Array.isArray(state.feed) ? state.feed : [];
+  const note = $('#activityNote');
+  if (note) note.textContent = feed.length ? `最近 ${feed.length} 条` : '等待变化';
+  if (!feed.length) {
+    box.innerHTML = '<div class="monitor-empty">文件变化会实时出现在这里。</div>';
+    return;
+  }
+  const counts = { dir: 0, update: 0, delete: 0 };
+  const hot = new Map();
+  for (const it of feed) {
+    if (counts[it.kind] !== undefined) counts[it.kind] += 1;
+    const p = String(it.path || '');
+    const parent = p.replace(/[\\/][^\\/]*$/, '') || p;
+    if (!parent) continue;
+    hot.set(parent, (hot.get(parent) || 0) + 1);
+  }
+  const hotRows = [...hot.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 4)
+    .map(([p, n]) => `<div class="monitor-hot-row"><span title="${esc(p)}">${esc(p)}</span><b>${n}</b></div>`)
+    .join('');
+  box.innerHTML = `<div class="monitor-counts">
+      <div class="monitor-count"><b>${fmtNum(counts.update)}</b><span>修改</span></div>
+      <div class="monitor-count"><b>${fmtNum(counts.dir)}</b><span>新增目录</span></div>
+      <div class="monitor-count"><b>${fmtNum(counts.delete)}</b><span>删除</span></div>
+    </div>
+    ${hotRows ? `<div class="monitor-hot">${hotRows}</div>` : ''}`;
+}
+
+function renderWatchStatus(s) {
+  const box = $('#watchList');
+  if (!box || !s) return;
+  const drives = s.drives || [];
+  const note = $('#watchNote');
+  const on = drives.filter((d) => d.watchState === 'on').length;
+  if (note) note.textContent = `${on}/${drives.length} 已监听`;
+  box.innerHTML = drives.map((d) => {
+    const state = d.watchState === 'on' ? 'on' : d.watchState === 'error' ? 'error' : '';
+    const label = d.watchState === 'on' ? '实时监听' : d.watchState === 'error' ? '监听受限' : d.state === 'scanning' ? '扫描中' : '未监听';
+    return `<div class="watch-row"><b>${esc(d.letter)}</b><span class="watch-state ${state}">${label}</span></div>`;
+  }).join('') || '<div class="browser-empty">暂无监控目录。</div>';
+}
+
+function renderDirectoryTree() {
+  const box = $('#treeList');
+  if (!box) return;
+  const L = state.listing;
+  if (!L) {
+    box.innerHTML = '<div class="browser-empty">正在读取目录…</div>';
+    return;
+  }
+  const note = $('#treeNote');
+  if (note) note.textContent = L.overview ? (state.scope === 'usb' ? 'U 盘总览' : '磁盘总览') : (L.path || '当前目录');
+  const children = (L.children || []).slice().sort((a, b) => {
+    if (!!b.isDir !== !!a.isDir) return b.isDir ? 1 : -1;
+    return (b.size || 0) - (a.size || 0);
+  }).slice(0, 80);
+  const root = `<div class="tree-row is-file"><span class="ti">◆</span><span class="tn">${esc(L.name || L.path || '总览')}</span><span class="ts">${fmtBytes(L.size || 0)}</span></div>`;
+  const rows = children.map((c) => {
+    if (c.isDir) {
+      return `<button class="tree-row" type="button" data-tree-path="${esc(c.path)}" title="${esc(c.path)}"><span class="ti">▸</span><span class="tn">${esc(c.name)}</span><span class="ts">${fmtBytes(c.size || 0)}</span></button>`;
+    }
+    return `<div class="tree-row is-file" title="${esc(c.path)}"><span class="ti">·</span><span class="tn">${esc(c.name)}</span><span class="ts">${fmtBytes(c.size || 0)}</span></div>`;
+  }).join('');
+  box.innerHTML = root + rows;
+}
+
+function renderFileInfo() {
+  const box = $('#fileInfoGrid');
+  if (!box) return;
+  const L = state.listing;
+  if (!L) {
+    box.innerHTML = '<div class="browser-empty">选择一个目录后显示信息。</div>';
+    return;
+  }
+  const note = $('#fileInfoNote');
+  if (note) note.textContent = L.overview ? '总览' : '目录详情';
+  box.innerHTML = `
+    <div class="info-cell wide"><b>${esc(L.path || (L.overview ? '磁盘 / U 盘总览' : '—'))}</b><span>当前路径</span></div>
+    <div class="info-cell"><b>${fmtBytes(L.size || 0)}</b><span>大小</span></div>
+    <div class="info-cell"><b>${fmtNum(L.files || 0)}</b><span>文件数</span></div>
+    <div class="info-cell"><b>${fmtNum(L.dirs || 0)}</b><span>文件夹数</span></div>
+    <div class="info-cell"><b>${fmtNum(L.totalChildren || L.children?.length || 0)}</b><span>子项</span></div>
+    <div class="info-cell"><b>${L.capacity ? fmtBytes(L.capacity) : '—'}</b><span>所在磁盘容量</span></div>
+    <div class="info-cell"><b>${L.free != null ? fmtBytes(L.free) : '—'}</b><span>剩余空间</span></div>`;
+}
+
 function render() {
   if (!state.listing) return;
   renderBreadcrumb();
   updateHeadings();
   renderChart();
   renderTable();
+  renderBookmarks();
+  renderRecentDirs();
+  renderDirectoryTree();
+  renderFileInfo();
 }
 
 function updateHeadings() {
