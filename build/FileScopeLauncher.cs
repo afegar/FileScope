@@ -15,14 +15,14 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("磁盘文件实时监控")]
 [assembly: AssemblyProduct("FileScope")]
 [assembly: AssemblyCompany("FileScope")]
-[assembly: AssemblyVersion("1.5.7.0")]
-[assembly: AssemblyFileVersion("1.5.7.0")]
+[assembly: AssemblyVersion("1.8.0.0")]
+[assembly: AssemblyFileVersion("1.8.0.0")]
 
 namespace FileScopeLauncher
 {
     internal static class Program
     {
-        private const string VersionText = "1.5.7";
+        private const string VersionText = "1.8.0";
         private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string RunName = "FileScope";
 
@@ -116,20 +116,11 @@ namespace FileScopeLauncher
                 StartOpenTimer();
                 StartServer();
 
-                if (!isAutoStart)
-                {
-                    mainForm = new WebViewForm(webViewDataDir);
-                }
+                string miniPosition = ReadStartupMiniPosition();
+                mainForm = new WebViewForm(webViewDataDir, isAutoStart, miniPosition);
                 BeginNavigateWhenReady();
 
-                if (mainForm != null)
-                {
-                    Application.Run(mainForm);
-                }
-                else
-                {
-                    Application.Run(new TrayContext());
-                }
+                Application.Run(mainForm);
             }
             catch (Exception ex)
             {
@@ -248,7 +239,7 @@ namespace FileScopeLauncher
             var psi = new ProcessStartInfo
             {
                 FileName = nodeExe,
-                Arguments = "\"" + serverJs + "\"",
+                Arguments = "--max-old-space-size=256 --max-semi-space-size=8 \"" + serverJs + "\"",
                 WorkingDirectory = appDir,
                 UseShellExecute = false,
                 CreateNoWindow = true,
@@ -580,11 +571,17 @@ namespace FileScopeLauncher
                     Form target = mainForm;
                     if (target != null && target.IsHandleCreated)
                     {
+                        WebViewForm webForm = target as WebViewForm;
+                        string navigationUrl = url;
+                        if (webForm != null && webForm.IsInMiniMode)
+                        {
+                            navigationUrl = navigationUrl.TrimEnd('/') + "/mini.html";
+                        }
                         try
                         {
                             target.BeginInvoke(new Action(delegate
                             {
-                                if (!target.IsDisposed) ((WebViewForm)target).Navigate(url);
+                                if (!target.IsDisposed) ((WebViewForm)target).Navigate(navigationUrl);
                             }));
                         }
                         catch { }
@@ -612,6 +609,8 @@ namespace FileScopeLauncher
             }
             else
             {
+                WebViewForm webForm = form as WebViewForm;
+                if (webForm != null) webForm.EnsureNormalMode();
                 form.ShowInTaskbar = true;
                 form.Show();
                 if (form.WindowState == FormWindowState.Minimized)
@@ -829,7 +828,7 @@ namespace FileScopeLauncher
             tray.ShowBalloonTip(
                 3000,
                 "FileScope",
-                isAutoStart ? "已在后台启动，正在建立文件索引。" : "正在启动，界面窗口马上出现。",
+                isAutoStart ? "已在小窗启动，正在建立文件索引。" : "正在启动，界面窗口马上出现。",
                 ToolTipIcon.Info
             );
         }
@@ -884,6 +883,21 @@ namespace FileScopeLauncher
             }
         }
 
+        internal static string ReadStartupMiniPosition()
+        {
+            try
+            {
+                string file = Path.Combine(dataDir, "autostart-position.txt");
+                if (File.Exists(file))
+                {
+                    string value = File.ReadAllText(file).Trim().ToLowerInvariant();
+                    if (value == "top-left" || value == "top-right") return value;
+                }
+            }
+            catch { }
+            return "top-right";
+        }
+
         private static void ToggleAutostartFromTray()
         {
             try
@@ -894,7 +908,7 @@ namespace FileScopeLauncher
                 tray.ShowBalloonTip(
                     2500,
                     "FileScope",
-                    next ? "已开启开机自启（登录后静默运行）" : "已关闭开机自启",
+                    next ? "已开启开机自启（登录后以小窗启动）" : "已关闭开机自启",
                     ToolTipIcon.Info
                 );
             }
@@ -997,4 +1011,3 @@ namespace FileScopeLauncher
         }
     }
 }
-

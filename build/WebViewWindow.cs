@@ -22,8 +22,23 @@ namespace FileScopeLauncher
         private bool normalTopMost;
         private bool suspendedByMinimize;
         private bool suspendBusy;
+        private const int WM_MOVING = 0x0216;
 
-        public WebViewForm(string userDataFolder)
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeRect
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        public bool IsInMiniMode
+        {
+            get { return miniMode; }
+        }
+
+        public WebViewForm(string userDataFolder, bool startInMiniMode = false, string miniPosition = "top-right")
         {
             this.userDataFolder = userDataFolder;
             Text = "FileScope · 磁盘文件实时监控";
@@ -37,6 +52,38 @@ namespace FileScopeLauncher
                 Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
             }
             catch { }
+
+            if (startInMiniMode)
+            {
+                try
+                {
+                    Rectangle work = Screen.PrimaryScreen.WorkingArea;
+                    int normalWidth = Math.Min(1500, Math.Max(980, work.Width - 80));
+                    int normalHeight = Math.Min(950, Math.Max(640, work.Height - 80));
+                    normalBounds = new Rectangle(
+                        work.Left + (work.Width - normalWidth) / 2,
+                        work.Top + (work.Height - normalHeight) / 2,
+                        normalWidth,
+                        normalHeight
+                    );
+                    normalState = FormWindowState.Normal;
+                    normalTopMost = false;
+                    miniMode = true;
+                    StartPosition = FormStartPosition.Manual;
+                    TopMost = true;
+                    MinimumSize = new Size(560, 340);
+                    ClientSize = new Size(600, 380);
+                    int left = string.Equals(miniPosition, "top-left", StringComparison.OrdinalIgnoreCase)
+                        ? work.Left + 18
+                        : work.Right - Width - 18;
+                    Location = new Point(
+                        Math.Max(work.Left + 12, left),
+                        work.Top + 18
+                    );
+                    Text = "FileScope · 小窗";
+                }
+                catch { }
+            }
 
             webView = new WebView2 { Dock = DockStyle.Fill };
             try
@@ -90,6 +137,28 @@ namespace FileScopeLauncher
                 DwmSetWindowAttribute(Handle, 20, ref dark, sizeof(int));
             }
             catch { }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (miniMode && m.Msg == WM_MOVING && m.LParam != IntPtr.Zero)
+            {
+                NativeRect rect = (NativeRect)Marshal.PtrToStructure(m.LParam, typeof(NativeRect));
+                Rectangle proposed = Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
+                Rectangle work = Screen.FromRectangle(proposed).WorkingArea;
+                int width = proposed.Width;
+                int height = proposed.Height;
+                int left = Math.Max(work.Left, Math.Min(work.Right - width, proposed.Left));
+                int top = Math.Max(work.Top, Math.Min(work.Bottom - height, proposed.Top));
+                rect.Left = left;
+                rect.Top = top;
+                rect.Right = left + width;
+                rect.Bottom = top + height;
+                Marshal.StructureToPtr(rect, m.LParam, false);
+                m.Result = (IntPtr)1;
+                return;
+            }
+            base.WndProc(ref m);
         }
 
         protected override async void OnShown(EventArgs e)
@@ -161,6 +230,10 @@ namespace FileScopeLauncher
                 {
                     ExitMiniMode();
                 }
+                else if (string.Equals(msg, "restore", StringComparison.OrdinalIgnoreCase))
+                {
+                    RestoreFullApp();
+                }
             }
             catch (Exception ex)
             {
@@ -184,6 +257,22 @@ namespace FileScopeLauncher
             {
                 Program.LogMessage("context menu failed: " + ex.Message);
             }
+        }
+
+        public void EnsureNormalMode()
+        {
+            if (!miniMode) return;
+            bool miniPage = false;
+            try
+            {
+                if (webView != null && webView.Source != null)
+                {
+                    miniPage = webView.Source.AbsolutePath.EndsWith("/mini.html", StringComparison.OrdinalIgnoreCase);
+                }
+            }
+            catch { }
+            if (miniPage) RestoreFullApp();
+            else ExitMiniMode();
         }
 
         private void EnterMiniMode()
@@ -217,6 +306,25 @@ namespace FileScopeLauncher
                 webView.Focus();
             }
             catch { }
+        }
+
+        private void RestoreFullApp()
+        {
+            string baseUrl = null;
+            try
+            {
+                if (webView != null && webView.Source != null)
+                {
+                    Uri source = webView.Source;
+                    if (source.Scheme == Uri.UriSchemeHttp || source.Scheme == Uri.UriSchemeHttps)
+                    {
+                        baseUrl = source.GetLeftPart(UriPartial.Authority) + "/";
+                    }
+                }
+            }
+            catch { }
+            ExitMiniMode();
+            if (!string.IsNullOrEmpty(baseUrl)) Navigate(baseUrl);
         }
 
         private void ExitMiniMode()

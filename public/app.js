@@ -27,6 +27,7 @@ const state = {
   autostart: null,
   view3d: false,
   viewNeural: false,
+  viewTree: false,
   network: null,
   processes: null,
   memory: null,
@@ -57,8 +58,76 @@ const state = {
   viewRequest: 0,
   lastRevealPath: '',
   lastRevealAt: 0,
+  lastMiniDriveOpenPath: '',
+  lastMiniDriveOpenAt: 0,
   bookmarks: [],
   recentDirs: [],
+};
+
+let interfaceMode = 'normal';
+let modeDragValue = 1;
+let modeDragging = false;
+let serverUiMode = '';
+
+function setServerUiMode(mode) {
+  const next = mode === 'normal' ? 'normal' : 'mini';
+  if (serverUiMode === next) return;
+  serverUiMode = next;
+  fetch('/api/ui-mode?mode=' + encodeURIComponent(next), { method: 'POST', cache: 'no-store', keepalive: true })
+    .catch(() => { serverUiMode = ''; });
+}
+
+const viewState = {
+  scale: 1,
+  x: 0,
+  y: 0,
+  dragging: false,
+  pointerId: null,
+  button: 0,
+  startX: 0,
+  startY: 0,
+  startPanX: 0,
+  startPanY: 0,
+  raf: 0,
+};
+
+const searchState = {
+  phase: 'idle',
+  query: '',
+  results: [],
+  token: 0,
+  litPaths: new Set(),
+  hoverPath: null,
+  selectedPath: null,
+  selectedItem: null,
+  charge: null,
+  revealTimer: 0,
+  chargeTimer: 0,
+  revealed: 0,
+  rankVisible: false,
+};
+
+const treeState = {
+  canvas: null,
+  ctx: null,
+  wrap: null,
+  tip: null,
+  nodes: new Map(),
+  rootId: '__root__',
+  loaded: false,
+  loading: null,
+  fetchedAt: 0,
+  starLocal: null,
+  starUsb: null,
+  topFiles: [],
+  modelVersion: 0,
+  hover: null,
+  width: 0,
+  height: 0,
+  dpr: 1,
+  raf: 0,
+  chargeRaf: 0,
+  lastChargeAt: 0,
 };
 
 const chart = {
@@ -138,6 +207,112 @@ function driveColor(letter) {
     driveColors.set(key, PALETTE[h % PALETTE.length]);
   }
   return driveColors.get(key);
+}
+
+/* ------------------------------ 路径 / 字号工具 ------------------------------ */
+
+function slashPath(value) {
+  return String(value == null ? '' : value).replace(/\\/g, '/');
+}
+
+function pathKey(value) {
+  const raw = slashPath(value);
+  if (raw === '/') return '/';
+  return raw.replace(/\/+$/, '').toLowerCase();
+}
+
+function pathPrefixes(value) {
+  const raw = slashPath(value);
+  if (!raw) return [];
+  const result = [];
+  const winDrive = raw.match(/^([A-Za-z]:)(?:\/|$)/);
+  if (winDrive) {
+    const drive = winDrive[1].toLowerCase();
+    result.push(drive);
+    const rest = raw.slice(winDrive[0].length).split('/').filter(Boolean);
+    let current = drive;
+    for (const part of rest) {
+      current += '/' + part;
+      result.push(current.toLowerCase());
+    }
+    return result;
+  }
+  if (raw.startsWith('/')) {
+    result.push('/');
+    const parts = raw.split('/').filter(Boolean);
+    let current = '';
+    for (const part of parts) {
+      current += '/' + part;
+      result.push(current.toLowerCase());
+    }
+    return result;
+  }
+  const parts = raw.split('/').filter(Boolean);
+  let current = '';
+  for (const part of parts) {
+    current = current ? current + '/' + part : part;
+    result.push(current.toLowerCase());
+  }
+  return result;
+}
+
+function pathLabelParts(value) {
+  const raw = slashPath(value);
+  const winDrive = raw.match(/^([A-Za-z]:)(?:\/|$)/);
+  if (winDrive) {
+    const drive = winDrive[1].toUpperCase();
+    const rest = raw.slice(winDrive[0].length).split('/').filter(Boolean);
+    const names = [drive].concat(rest);
+    return names.map((name, index) => ({
+      name,
+      path: index === 0 ? drive + '/' : drive + '/' + rest.slice(0, index).join('/'),
+    }));
+  }
+  if (raw.startsWith('/')) {
+    const rest = raw.split('/').filter(Boolean);
+    const names = ['/'].concat(rest);
+    return names.map((name, index) => ({
+      name,
+      path: index === 0 ? '/' : '/' + rest.slice(0, index).join('/'),
+    }));
+  }
+  const parts = raw.split('/').filter(Boolean);
+  return parts.map((name, index) => ({
+    name,
+    path: parts.slice(0, index + 1).join('/'),
+  }));
+}
+
+function pathDepth(value) {
+  return Math.max(0, pathPrefixes(value).length);
+}
+
+function pathInSet(prefixSet, value) {
+  return prefixSet.has(pathKey(value));
+}
+
+const TEXT_SCALE_KEY = 'fs_text_scale';
+const DEFAULT_TEXT_SCALE = 110;
+
+function getTextScalePercent() {
+  try {
+    const raw = Number(localStorage.getItem(TEXT_SCALE_KEY));
+    if (Number.isFinite(raw) && raw >= 90 && raw <= 120) return Math.round(raw);
+  } catch {}
+  return DEFAULT_TEXT_SCALE;
+}
+
+function applyTextScale(percent, persist) {
+  const value = Math.max(90, Math.min(120, Math.round(Number(percent) || DEFAULT_TEXT_SCALE)));
+  try {
+    document.documentElement.style.setProperty('--text-scale', String(value / 100));
+    if (persist) localStorage.setItem(TEXT_SCALE_KEY, String(value));
+  } catch {}
+  const label = $('#textSizeValue');
+  if (label) label.textContent = value + '%';
+  const range = $('#textSizeRange');
+  if (range && Number(range.value) !== value) range.value = String(value);
+  return value;
 }
 
 function within(child, parent) {
@@ -285,9 +460,14 @@ const MODULE_DEFS = [
   { id: 'fileinfo', name: '当前目录信息' },
   { id: 'usbfiles', name: '外部 U 盘文件' },
 ];
-const MODULE_STORAGE_KEY = 'fs_module_layout_v1.5.7';
+const MODULE_STORAGE_KEY = 'fs_module_layout_v1.8.0';
 const BOOKMARKS_KEY = 'fs_bookmarks_v1';
 const RECENT_DIRS_KEY = 'fs_recent_dirs_v1';
+const DEFAULT_APPLIED_MODULES = new Set([
+  'net', 'appmem', 'sysmem', 'proc', 'usbstat',
+  'drives', 'usbside', 'feed',
+  'viz', 'table', 'process', 'usbfiles',
+]);
 const EDIT_LAYOUT_BTN_HTML = '<svg viewBox="0 0 24 24"><path d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>编辑模块';
 const moduleUI = {
   initialized: false,
@@ -312,6 +492,17 @@ function moduleEl(id) {
 
 function moduleAppliedEntries() {
   return [...moduleUI.entries.values()].filter((e) => e.applied && !e.docked && e.el);
+}
+
+function clearSavedModuleLayoutsForLaunch() {
+  try {
+    const keys = [];
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const key = localStorage.key(i);
+      if (key && key.startsWith('fs_module_layout_')) keys.push(key);
+    }
+    for (const key of keys) localStorage.removeItem(key);
+  } catch {}
 }
 
 function setupModuleLayout() {
@@ -341,6 +532,7 @@ function setupModuleLayout() {
 
   const saved = loadModuleLayout();
   if (saved) applyModuleLayout(saved);
+  else applyDefaultModuleState();
   updateWorkspaceHeight();
 
   $('#btnEditModules').addEventListener('click', () => {
@@ -426,9 +618,23 @@ function applyModuleLayout(saved) {
   renderModuleDock();
 }
 
+function applyDefaultModuleState() {
+  for (const entry of moduleUI.entries.values()) {
+    entry.applied = DEFAULT_APPLIED_MODULES.has(entry.id);
+    entry.docked = false;
+    removeModuleEditChrome(entry);
+    entry.el.classList.remove('module-detached', 'dragging');
+    if (entry.applied) {
+      entry.el.classList.remove('module-vaulted');
+    } else {
+      entry.el.classList.add('module-vaulted');
+      $('#moduleVault').appendChild(entry.el);
+    }
+  }
+}
+
 function activateFreeform() {
-  if (moduleUI.freeform) return;
-  moduleUI.freeform = true;
+  if (moduleUI.freeform) return;  moduleUI.freeform = true;
   moduleUI.lastW = window.innerWidth;
   moduleUI.lastH = window.innerHeight;
   document.body.classList.add('module-freeform');
@@ -484,6 +690,7 @@ function updateWorkspaceHeight() {
 
 function scaleModulesToViewport() {
   if (!moduleUI.freeform) return;
+  if (document.body.classList.contains('mini-mode')) return;
   const nw = window.innerWidth;
   const nh = window.innerHeight;
   const ow = moduleUI.lastW || nw;
@@ -524,6 +731,7 @@ function resetModuleLayout() {
     entry.applied = true;
     entry.docked = false;
   }
+  applyDefaultModuleState();
   moduleUI.edit = false;
   moduleUI.freeform = false;
   moduleUI.contentHeight = 0;
@@ -547,6 +755,7 @@ function layerScroll() {
 
 function enterModuleEdit() {
   if (moduleUI.edit) return;
+  if (document.body.classList.contains('view-mode')) exitViewMode();
   if (!moduleUI.freeform) {
     for (const entry of moduleUI.entries.values()) {
       const r = entry.el.getBoundingClientRect();
@@ -576,6 +785,8 @@ function enterModuleEdit() {
   for (const entry of moduleUI.entries.values()) addModuleEditChrome(entry);
   renderModuleDock();
   saveModuleLayout();
+  interfaceMode = 'edit';
+  syncModeUI();
 }
 
 function exitModuleEdit() {
@@ -591,6 +802,8 @@ function exitModuleEdit() {
   for (const entry of moduleUI.entries.values()) removeModuleEditChrome(entry);
   updateWorkspaceHeight();
   if (moduleUI.freeform) saveModuleLayout();
+  if (interfaceMode === 'edit') interfaceMode = 'normal';
+  syncModeUI();
 }
 
 function addModuleEditChrome(entry) {
@@ -1014,6 +1227,11 @@ function openRequestModule() {
 
 
 function init() {
+  // 每次启动都使用默认布局，避免上次保存的模块位置/卸载状态影响本次打开。
+  clearSavedModuleLayoutsForLaunch();
+  const startupMini = new URLSearchParams(location.search).get('mini') === '1';
+  setServerUiMode(startupMini ? 'mini' : 'normal');
+  applyTextScale(getTextScalePercent(), false);
   chart.canvas = $('#treemap');
   chart.wrap = $('#canvasWrap');
   chart.ctx = chart.canvas.getContext('2d');
@@ -1021,11 +1239,24 @@ function init() {
   SoundFX.init();
   loadFileBrowserState();
   bindUI();
+  setupModeUI();
   setupChart();
   setup3D();
   setupUsb3D();
   setupNeural();
+  setupTree();
   setupAmbient();
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      stopAmbient();
+      if (neural.visible) stopNeural();
+      if (three.visible) stop3D();
+    } else if (!document.body.classList.contains('mini-mode')) {
+      startAmbient();
+      if (state.viewNeural) startNeural();
+      if (state.view3d) start3D();
+    }
+  });
   setupAiNotice();
   bindTelemetry();
   setupHints();
@@ -1039,13 +1270,14 @@ function init() {
   loadInsights();
   setInterval(loadInsights, 20000);
   runBoot();
+  if (startupMini) setMiniMode(true);
 
   const savedMode = localStorage.getItem('fs_view_mode') || (localStorage.getItem('fs_view3d') === '1' ? '3d' : '2d');
-  if (savedMode === '3d' || savedMode === 'neural') {
+  if (savedMode === '3d' || savedMode === 'neural' || savedMode === 'tree') {
     let waited = 0;
     const timer = setInterval(() => {
       waited += 1;
-      if (state.view3d || state.viewNeural) {
+      if (state.view3d || state.viewNeural || state.viewTree) {
         clearInterval(timer);
         return;
       }
@@ -1066,10 +1298,34 @@ function init() {
 function bindUI() {
   $('#btnMini').addEventListener('click', () => setMiniMode(true));
   $('#btnMiniRestore').addEventListener('click', () => setMiniMode(false));
+  const miniPanel = $('#miniPanel');
+  if (miniPanel) {
+    const openDriveCard = (card) => {
+      if (!card) return;
+      const path = card.dataset.drivePath;
+      if (!path) return;
+      const now = Date.now();
+      if (state.lastMiniDriveOpenPath === path && now - (state.lastMiniDriveOpenAt || 0) < 900) return;
+      state.lastMiniDriveOpenPath = path;
+      state.lastMiniDriveOpenAt = now;
+      openPath(path);
+    };
+    miniPanel.addEventListener('click', (e) => {
+      openDriveCard(e.target.closest('.mini-drive[data-drive-path]'));
+    });
+    miniPanel.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      const card = e.target.closest('.mini-drive[data-drive-path]');
+      if (!card) return;
+      e.preventDefault();
+      openDriveCard(card);
+    });
+  }
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && document.body.classList.contains('mini-mode')) setMiniMode(false);
     if ((e.ctrlKey || e.metaKey) && String(e.key).toLowerCase() === 'f') {
       e.preventDefault();
+      if (document.body.classList.contains('view-mode')) return;
       const box = $('#search');
       if (box) {
         box.focus();
@@ -1273,6 +1529,14 @@ function bindUI() {
   $('#btnHistory').addEventListener('click', () => openHistory(state.history.range || 24));
   $('#btnSettings').addEventListener('click', openSettings);
 
+  $('#modal').addEventListener('input', (e) => {
+    if (e.target && e.target.id === 'textSizeRange') {
+      applyTextScale(e.target.value, true);
+      if (document.body.classList.contains('view-mode')) applyViewTransform();
+      if (state.viewTree) scheduleTreeDraw();
+    }
+  });
+
   $('#modal').addEventListener('click', (e) => {
     if (e.target.closest('[data-close]')) closeModal();
     const rangeBtn = e.target.closest('[data-range]');
@@ -1287,6 +1551,11 @@ function bindUI() {
     }
     if (e.target.closest('#autostartSwitch')) {
       toggleAutostart();
+      return;
+    }
+    const positionBtn = e.target.closest('[data-autostart-position]');
+    if (positionBtn) {
+      setAutostartPosition(positionBtn.dataset.autostartPosition);
       return;
     }
     const action = e.target.closest('[data-action]');
@@ -1316,41 +1585,53 @@ function bindUI() {
   });
 
   const search = $('#search');
-  search.addEventListener('input', () => {
-    clearTimeout(state.searchTimer);
-    const q = search.value.trim();
-    if (!q) {
-      hideSearch();
-      return;
-    }
-    state.searchTimer = setTimeout(() => doSearch(q), 220);
-  });
-  search.addEventListener('focus', () => {
-    if (search.value.trim()) doSearch(search.value.trim());
-  });
-
-  $('#searchResults').addEventListener('click', (e) => {
-    const item = e.target.closest('.sr-item');
-    if (!item) return;
-      hideSearch();
-      $('#search').value = '';
-      if (item.dataset.dir === '1') {
-        loadDir(item.dataset.path);
-      } else {
-        openFileDetail({
-          name: item.dataset.name,
-          path: item.dataset.path,
-          size: Number(item.dataset.size),
-          mtime: Number(item.dataset.mtime) || 0,
-          drive: item.dataset.drive,
-          isDir: false,
-        });
+  if (search) {
+    search.addEventListener('input', searchInputChanged);
+    search.addEventListener('focus', searchFocusState);
+    search.addEventListener('mousedown', searchFocusState);
+    search.addEventListener('blur', searchBlurState);
+    search.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        startSearch();
       }
-  });
+    });
+  }
+  const searchGo = $('#searchGo');
+  if (searchGo) searchGo.addEventListener('click', startSearch);
 
-  document.addEventListener('click', (e) => {
-    if (!e.target.closest('.search')) hideSearch();
-  });
+  const rankList = $('#searchRankList');
+  if (rankList) {
+    rankList.addEventListener('mouseover', (e) => {
+      const row = e.target.closest('.search-rank-item');
+      if (!row) return;
+      const item = searchState.results[Number(row.dataset.searchIndex)];
+      if (item) setSearchHoverPath(item.path);
+    });
+    rankList.addEventListener('mouseleave', () => setSearchHoverPath(null));
+    rankList.addEventListener('click', (e) => {
+      const row = e.target.closest('.search-rank-item');
+      if (!row) return;
+      const item = searchState.results[Number(row.dataset.searchIndex)];
+      if (item) startPathCharge(item.path, item);
+    });
+    rankList.addEventListener('dblclick', (e) => {
+      const row = e.target.closest('.search-rank-item');
+      if (!row) return;
+      const item = searchState.results[Number(row.dataset.searchIndex)];
+      if (item) revealPath(item.path);
+    });
+    rankList.addEventListener('contextmenu', (e) => {
+      const row = e.target.closest('.search-rank-item');
+      if (!row) return;
+      e.preventDefault();
+      const item = searchState.results[Number(row.dataset.searchIndex)];
+      if (item) revealPath(item.path);
+    });
+  }
+
+  const settingsTop = $('#btnSettingsTop');
+  if (settingsTop) settingsTop.addEventListener('click', openSettings);
 }
 
 /* ------------------------------ SSE ------------------------------ */
@@ -1395,13 +1676,35 @@ function setLive(kind, title, sub) {
   $('#liveSub').textContent = sub;
 }
 
+let miniSnapshotSeq = 0;
+
 function setMiniMode(on) {
   const next = !!on;
   if (next === document.body.classList.contains('mini-mode')) return;
+  if (next && interfaceMode !== 'normal') applyInterfaceMode('normal');
   document.body.classList.toggle('mini-mode', next);
+  setServerUiMode(next ? 'mini' : 'normal');
+  if (next) {
+    hideTooltip();
+    hideNeuralTip();
+    hide3DTip();
+    hideTreeTip();
+    if (neural.visible) stopNeural();
+    if (three.visible) stop3D();
+    stopAmbient();
+  } else {
+    startAmbient();
+    if (state.viewNeural) startNeural();
+    if (state.view3d) start3D();
+  }
   const panel = $('#miniPanel');
   if (panel) panel.classList.toggle('hidden', !next);
-  if (next) renderMini();
+  miniSnapshotSeq += 1;
+  if (next) {
+    const seq = miniSnapshotSeq;
+    renderMini(state.status);
+    loadMiniSnapshot(seq);
+  }
   try {
     if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
       window.chrome.webview.postMessage(next ? 'mini' : 'normal');
@@ -1411,55 +1714,351 @@ function setMiniMode(on) {
   } catch {}
 }
 
-function renderMini() {
+async function loadMiniSnapshot(seq) {
+  let status = null;
+  try {
+    const res = await fetch('/api/status', { cache: 'no-store' });
+    if (res.ok) status = await res.json();
+  } catch {}
+  if (seq !== miniSnapshotSeq || !document.body.classList.contains('mini-mode')) return;
+  if (status && Array.isArray(status.drives)) {
+    renderMini(status);
+    return;
+  }
+  if (state.status) renderMini(state.status);
+  else renderMiniUnavailable('暂时无法读取磁盘信息');
+}
+
+function renderMiniUnavailable(text) {
+  const localCount = $('#miniLocalCount');
+  const usbCount = $('#miniUsbCount');
+  if (localCount) localCount.textContent = '—';
+  if (usbCount) usbCount.textContent = '—';
+  const empty = `<div class="mini-empty">${esc(text)}</div>`;
+  const localList = $('#miniLocalList');
+  const usbList = $('#miniUsbList');
+  if (localList) localList.innerHTML = empty;
+  if (usbList) usbList.innerHTML = empty;
+}
+
+function renderMini(status) {
   if (!document.body.classList.contains('mini-mode')) return;
-  const s = state.status;
-  if (!s) return;
-  const local = (s.drives || []).filter((d) => !d.removable);
-  const usb = (s.drives || []).filter((d) => d.removable);
+  const s = status;
   const setText = (id, value) => {
     const el = $('#' + id);
     if (el) el.textContent = value;
   };
-  setText('miniTotal', fmtBytes(s.totals.bytes));
-  setText('miniFiles', fmtNum(s.totals.files));
-  setText('miniDrives', `${local.length} / ${usb.length}`);
-  setText('miniUsb', usb.length);
-  const net = state.network;
-  setText('miniNetDown', fmtSpeed(net ? net.down : 0));
-  setText('miniNetUp', fmtSpeed(net ? net.up : 0));
-  const mem = state.memory;
-  if (mem && mem.system) {
-    const total = mem.system.total || 1;
-    const used = mem.system.used || 0;
-    const pct = Math.min(100, (used / total) * 100);
-    setText('miniMem', pct.toFixed(1) + '%');
-    setText('miniMemSub', `${fmtBytes(used)} / ${fmtBytes(total)}`);
-    const bar = $('#miniMemBar');
-    if (bar) bar.style.width = pct.toFixed(1) + '%';
+  if (!s || !Array.isArray(s.drives)) {
+    setText('miniLocalCount', '—');
+    setText('miniUsbCount', '—');
+    const waiting = '<div class="mini-empty">正在读取磁盘信息…</div>';
+    const localList = $('#miniLocalList');
+    const usbList = $('#miniUsbList');
+    if (localList) localList.innerHTML = waiting;
+    if (usbList) usbList.innerHTML = waiting;
+    return;
   }
-  const proc = state.processes && state.processes.list ? state.processes.list[0] : null;
-  setText('miniProc', proc ? proc.name : '—');
-  setText('miniProcSub', proc ? `${fmtBytes(proc.mem)} · 处理器 ${Number(proc.cpu || 0).toFixed(1)}%` : '等待进程数据');
-  const firstUsb = usb[0];
-  const usbBox = document.querySelector('.mini-usb');
-  if (usbBox) {
-    usbBox.classList.toggle('has-usb', !!firstUsb);
-    usbBox.classList.toggle('has-risk', !!(firstUsb && Number(firstUsb.suspiciousCount) > 0));
+  const byLetter = (a, b) => String(a.letter || '').localeCompare(String(b.letter || ''), 'en', { numeric: true });
+  const local = (s.drives || []).filter((d) => !d.removable).sort(byLetter);
+  const usb = (s.drives || []).filter((d) => d.removable).sort(byLetter);
+  setText('miniLocalCount', local.length ? `${local.length} 个本地磁盘` : '未检测到');
+  setText('miniUsbCount', usb.length ? `${usb.length} 个外部 U 盘` : '未连接');
+
+  const driveHtml = (d) => {
+    const total = d.total != null && isFinite(Number(d.total)) ? Number(d.total) : null;
+    const free = d.free != null && isFinite(Number(d.free)) ? Number(d.free) : null;
+    const used = total != null && free != null ? Math.max(0, total - free) : null;
+    const pct = total && used != null ? Math.max(0, Math.min(100, (used / total) * 100)) : null;
+    const color = driveColor(d.letter);
+    const name = d.volumeName || (d.removable ? '可移动磁盘' : '本地磁盘');
+    const usedText = used != null ? `已用 ${fmtBytes(used)}` : '已用 未知';
+    const freeText = free != null ? `剩余 ${fmtBytes(free)}` : '剩余 未知';
+    const pctText = pct != null ? `${pct.toFixed(0)}%` : '—';
+    const root = d.root || (d.letter ? `${d.letter}:\\` : '');
+    const driveAction = root
+      ? ` data-drive-path="${esc(root)}" role="button" tabindex="0" title="在资源管理器中打开 ${esc(d.letter || '')} 盘" aria-label="在资源管理器中打开 ${esc(d.letter || '')} 盘"`
+      : '';
+    return `<div class="mini-drive${root ? ' mini-drive-open' : ''}"${driveAction}>
+      <div class="mini-drive-top">
+        <span class="mini-drive-letter" style="color:${color}">${esc(d.letter || '?')}</span>
+        <span class="mini-drive-name">${esc(name)}</span>
+        <span class="mini-drive-total">${total != null ? fmtBytes(total) : '容量未知'}</span>
+      </div>
+      <div class="mini-drive-bar"><i style="width:${pct != null ? pct.toFixed(1) : 0}%;background:${color}"></i></div>
+      <div class="mini-drive-meta">
+        <span>${usedText}</span>
+        <span>${freeText} · ${pctText}</span>
+      </div>
+    </div>`;
+  };
+
+  const localList = $('#miniLocalList');
+  const usbList = $('#miniUsbList');
+  if (localList) {
+    localList.innerHTML = local.length
+      ? local.map(driveHtml).join('')
+      : '<div class="mini-empty">未检测到系统硬盘</div>';
   }
-  if (firstUsb) {
-    setText('miniUsbInfo', `${firstUsb.letter} ${firstUsb.volumeName || 'U盘'}`);
-    setText(
-      'miniUsbSub',
-      `读 ${fmtSpeed(firstUsb.readBps || 0)} · 写 ${fmtSpeed(firstUsb.writeBps || 0)} · 高风险 ${fmtNum(firstUsb.suspiciousCount || 0)}`
-    );
+  if (usbList) {
+    usbList.innerHTML = usb.length
+      ? usb.map(driveHtml).join('')
+      : '<div class="mini-empty">未连接外部 U 盘</div>';
+  }
+}
+
+/* ------------------------------ 三模式 / 查看模式 ------------------------------ */
+
+function clampValue(value, min, max) {
+  return Math.max(min, Math.min(max, value));
+}
+
+function normalizeInterfaceMode(mode) {
+  return mode === 'edit' || mode === 'view' ? mode : 'normal';
+}
+
+function interfaceModeIndex(mode) {
+  return mode === 'edit' ? 0 : mode === 'view' ? 2 : 1;
+}
+
+function interfaceModeLabel(mode) {
+  return mode === 'edit' ? '编辑模式' : mode === 'view' ? '查看模式' : '普通模式';
+}
+
+function positionModeThumb(value, dragging) {
+  const track = $('#modeTrack');
+  const thumb = $('#modeThumb');
+  if (!track || !thumb) return;
+  const width = track.clientWidth;
+  const thumbWidth = thumb.offsetWidth;
+  if (!width || !thumbWidth) return;
+  const usable = Math.max(0, width - thumbWidth - 8);
+  const left = 4 + usable * (clampValue(value, 0, 2) / 2);
+  thumb.style.left = left.toFixed(1) + 'px';
+  if (!dragging) thumb.style.transition = 'left 0.2s cubic-bezier(0.2, 0.8, 0.2, 1)';
+}
+
+function syncModeUI(value) {
+  const slider = $('#modeSlider');
+  if (!slider) return;
+  const modeList = ['edit', 'normal', 'view'];
+  const index = modeDragging && typeof value === 'number'
+    ? Math.round(clampValue(value, 0, 2))
+    : interfaceModeIndex(interfaceMode);
+  for (const option of $$('.mode-option')) {
+    option.classList.toggle('active', option.dataset.mode === modeList[index]);
+  }
+  slider.setAttribute('aria-valuenow', String(index));
+  slider.setAttribute('aria-valuetext', interfaceModeLabel(modeList[index]));
+  if (!modeDragging) positionModeThumb(index, false);
+}
+
+function setModeProvisional(value) {
+  modeDragValue = clampValue(value, 0, 2);
+  positionModeThumb(modeDragValue, true);
+  syncModeUI(modeDragValue);
+}
+
+function modeValueFromPointer(event) {
+  const track = $('#modeTrack');
+  const thumb = $('#modeThumb');
+  if (!track || !thumb) return 0;
+  const rect = track.getBoundingClientRect();
+  const usable = Math.max(1, rect.width - thumb.offsetWidth - 8);
+  const left = clampValue(event.clientX - rect.left - thumb.offsetWidth / 2, 4, rect.width - thumb.offsetWidth - 4);
+  thumb.style.left = left.toFixed(1) + 'px';
+  return ((left - 4) / usable) * 2;
+}
+
+function applyInterfaceMode(mode) {
+  const next = normalizeInterfaceMode(mode);
+  if (next === 'view') {
+    if (moduleUI.edit) exitModuleEdit();
+    enterViewMode();
+    return;
+  }
+  if (interfaceMode === 'view') exitViewMode();
+  if (next === 'edit') {
+    if (!moduleUI.edit) enterModuleEdit();
+    interfaceMode = 'edit';
+    syncModeUI();
+    return;
+  }
+  if (moduleUI.edit) exitModuleEdit();
+  interfaceMode = 'normal';
+  syncModeUI();
+}
+
+function viewOriginY() {
+  const stage = $('#viewStage');
+  if (!stage) return 0;
+  const rect = stage.getBoundingClientRect();
+  return Math.max(0, Math.round(rect.top));
+}
+
+function applyViewTransform() {
+  const stage = $('#viewStage');
+  if (!stage) return;
+  const vw = stage.clientWidth;
+  const vh = stage.clientHeight;
+  if (!vw || !vh) return;
+  const scale = clampValue(viewState.scale, 0.75, 3.2);
+  viewState.scale = scale;
+  const sw = vw * scale;
+  const sh = vh * scale;
+  if (scale <= 1) {
+    viewState.x = (vw - sw) / 2;
+    viewState.y = (vh - sh) / 2;
   } else {
-    setText('miniUsbInfo', '未连接');
-    setText('miniUsbSub', '插入后自动识别');
+    viewState.x = clampValue(viewState.x, vw - sw, 0);
+    viewState.y = clampValue(viewState.y, vh - sh, 0);
   }
-  setText('miniScan', s.scanning ? `正在统计 · ${fmtNum(s.totals.files)} 个文件` : '实时监控中');
-  const now = new Date();
-  setText('miniTime', now.toLocaleTimeString('zh-CN', { hour12: false }));
+  const root = document.documentElement;
+  root.style.setProperty('--view-x', viewState.x.toFixed(1) + 'px');
+  root.style.setProperty('--view-y', viewState.y.toFixed(1) + 'px');
+  root.style.setProperty('--view-scale', String(scale));
+  root.style.setProperty('--view-origin-y', viewOriginY() + 'px');
+}
+
+function zoomViewAt(clientX, clientY, factor) {
+  const stage = $('#viewStage');
+  if (!stage) return;
+  const rect = stage.getBoundingClientRect();
+  const px = clientX - rect.left;
+  const py = clientY - rect.top;
+  const oldScale = viewState.scale;
+  const newScale = clampValue(oldScale * factor, 0.75, 3.2);
+  if (Math.abs(newScale - oldScale) < 0.001) return;
+  const contentX = (px - viewState.x) / oldScale;
+  const contentY = (py - viewState.y) / oldScale;
+  viewState.scale = newScale;
+  viewState.x = px - contentX * newScale;
+  viewState.y = py - contentY * newScale;
+  applyViewTransform();
+}
+
+function enterViewMode() {
+  if (moduleUI.edit) exitModuleEdit();
+  interfaceMode = 'view';
+  treeState.hover = null;
+  neural.hover = null;
+  hideTreeTip();
+  hideNeuralTip();
+  hide3DTip();
+  hideTooltip();
+  viewState.scale = 1;
+  viewState.x = 0;
+  viewState.y = 0;
+  viewState.dragging = false;
+  viewState.pointerId = null;
+  document.body.classList.add('view-mode');
+  const shield = $('#viewShield');
+  if (shield) shield.classList.remove('hidden');
+  applyViewTransform();
+  syncModeUI();
+}
+
+function exitViewMode() {
+  if (!document.body.classList.contains('view-mode')) {
+    if (interfaceMode === 'view') {
+      interfaceMode = 'normal';
+      syncModeUI();
+    }
+    return;
+  }
+  document.body.classList.remove('view-mode');
+  const shield = $('#viewShield');
+  if (shield) shield.classList.add('hidden');
+  viewState.dragging = false;
+  viewState.pointerId = null;
+  viewState.scale = 1;
+  viewState.x = 0;
+  viewState.y = 0;
+  interfaceMode = 'normal';
+  syncModeUI();
+}
+
+function setupModeUI() {
+  const slider = $('#modeSlider');
+  const track = $('#modeTrack');
+  const shield = $('#viewShield');
+  if (slider && track) {
+    track.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      modeDragging = true;
+      slider.classList.add('dragging');
+      track.setPointerCapture && track.setPointerCapture(e.pointerId);
+      const value = modeValueFromPointer(e);
+      setModeProvisional(value);
+      e.preventDefault();
+    });
+    track.addEventListener('pointermove', (e) => {
+      if (!modeDragging) return;
+      setModeProvisional(modeValueFromPointer(e));
+    });
+    const end = () => {
+      if (!modeDragging) return;
+      modeDragging = false;
+      slider.classList.remove('dragging');
+      applyInterfaceMode(['edit', 'normal', 'view'][Math.round(modeDragValue)]);
+    };
+    track.addEventListener('pointerup', end);
+    track.addEventListener('pointercancel', () => {
+      modeDragging = false;
+      slider.classList.remove('dragging');
+      syncModeUI();
+    });
+    slider.addEventListener('keydown', (e) => {
+      let next = interfaceModeIndex(interfaceMode);
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') next -= 1;
+      else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') next += 1;
+      else if (e.key === 'Home') next = 0;
+      else if (e.key === 'End') next = 2;
+      else return;
+      e.preventDefault();
+      applyInterfaceMode(['edit', 'normal', 'view'][clampValue(next, 0, 2)]);
+    });
+  }
+  if (shield) {
+    shield.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 && e.button !== 2) return;
+      viewState.dragging = true;
+      viewState.pointerId = e.pointerId;
+      viewState.button = e.button;
+      viewState.startX = e.clientX;
+      viewState.startY = e.clientY;
+      viewState.startPanX = viewState.x;
+      viewState.startPanY = viewState.y;
+      shield.setPointerCapture && shield.setPointerCapture(e.pointerId);
+      e.preventDefault();
+    });
+    shield.addEventListener('pointermove', (e) => {
+      if (!viewState.dragging || e.pointerId !== viewState.pointerId) return;
+      viewState.x = viewState.startPanX + (e.clientX - viewState.startX);
+      viewState.y = viewState.startPanY + (e.clientY - viewState.startY);
+      applyViewTransform();
+      e.preventDefault();
+    });
+    const endDrag = (e) => {
+      if (!viewState.dragging) return;
+      if (e && e.pointerId !== viewState.pointerId) return;
+      viewState.dragging = false;
+      viewState.pointerId = null;
+      try { shield.releasePointerCapture && shield.releasePointerCapture(e.pointerId); } catch {}
+    };
+    shield.addEventListener('pointerup', endDrag);
+    shield.addEventListener('pointercancel', endDrag);
+    shield.addEventListener('contextmenu', (e) => e.preventDefault());
+    shield.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      const factor = Math.exp(-e.deltaY * 0.0014);
+      zoomViewAt(e.clientX, e.clientY, factor);
+    }, { passive: false });
+  }
+  window.addEventListener('resize', () => {
+    if (!modeDragging) syncModeUI();
+    if (document.body.classList.contains('view-mode')) applyViewTransform();
+  });
+  syncModeUI();
 }
 
 function applyStatus(s) {
@@ -1525,7 +2124,7 @@ function applyStatus(s) {
   }
 
   document.title = `FileScope · ${fmtBytes(s.totals.bytes)} · ${fmtNum(s.totals.files)} 个文件`;
-  renderMini();
+  treeOnStatusChange();
 }
 
 function renderScanStrip(s) {
@@ -2104,7 +2703,6 @@ async function loadDir(p, opts = {}) {
     state.listing = data;
     state.path = data.path;
     if (previousPath !== data.path) resetChartZoom(false);
-    hideSearch();
     render();
     if (!data.overview) trackRecentDir();
     if (!opts.silent) {
@@ -2117,6 +2715,7 @@ async function loadDir(p, opts = {}) {
 
 let topDirsToken = 0;
 async function loadTopDirs() {
+  if (document.body.classList.contains('mini-mode')) return;
   const box = $('#topDirsList');
   if (!box) return;
   const token = ++topDirsToken;
@@ -2153,6 +2752,7 @@ function rankRows(items, renderer) {
 }
 
 async function loadRankPanels() {
+  if (document.body.classList.contains('mini-mode')) return;
   try {
     const [largest, types, recent] = await Promise.all([
       fetch('/api/top?limit=8', { cache: 'no-store' }).then((r) => r.ok ? r.json() : null),
@@ -2203,6 +2803,7 @@ async function loadRankPanels() {
 }
 
 async function loadInsights() {
+  if (document.body.classList.contains('mini-mode')) return;
   try {
     const res = await fetch('/api/insights', { cache: 'no-store' });
     if (!res.ok) return;
@@ -2405,7 +3006,11 @@ function updateHeadings() {
   if (!L) return;
   const usbScope = L.overview ? (L.overviewScope === 'usb' || state.scope === 'usb') : state.scope === 'usb';
   const baseTitle = L.overview ? (usbScope ? '外部 U 盘总览' : '本地磁盘总览') : L.path;
-  const title = state.viewNeural ? `星图 · ${baseTitle}` : baseTitle;
+  const title = state.viewNeural
+    ? `星图 · ${baseTitle}`
+    : state.viewTree
+      ? `树状图 · ${baseTitle}`
+      : baseTitle;
   $('#vizTitle').textContent = title;
   $('#tableTitle').textContent = baseTitle;
 
@@ -2415,6 +3020,8 @@ function updateHeadings() {
 
   $('#vizSub').textContent = state.viewNeural
     ? '星图 · 每颗粒子 = 一个文件 · 形状 = 格式 · 拖拽旋转 / 滚轮缩放'
+    : state.viewTree
+      ? '树状图 · 根目录向上分支 · 搜索或点击文件点亮路径'
     : L.overview
       ? (usbScope ? '每个矩形 = 一个外部 U 盘，面积 = U 盘里的文件大小' : '每个矩形 = 一个本地磁盘，面积 = 磁盘里的文件大小')
       : `面积 = 大小 · ${fmtBytes(L.size)} · ${fmtNum(L.files)} 个文件${extra}`;
@@ -2573,6 +3180,7 @@ function setupChart() {
   $('#view2d').addEventListener('click', () => setViewMode('2d'));
   $('#view3d').addEventListener('click', () => setViewMode('3d'));
   $('#viewNeural').addEventListener('click', () => setViewMode('neural'));
+  $('#viewTree').addEventListener('click', () => setViewMode('tree'));
   $('#threeAuto').addEventListener('click', () => {
     if (!three.ready) return;
     three.auto = !three.auto;
@@ -2691,6 +3299,9 @@ function renderChart() {
     } else {
       scheduleNeural();
     }
+  } else if (state.viewTree) {
+    treeEnsureData();
+    scheduleTreeDraw();
   }
 }
 
@@ -3089,6 +3700,7 @@ function renderFeed() {
 }
 
 function tick() {
+  if (document.body.classList.contains('mini-mode')) return;
   const s = state.status;
   const now = Date.now();
   if (!s || now - (s.now || 0) > 5000) {
@@ -3123,53 +3735,1103 @@ function onInvalidate(data) {
   }, 300);
 }
 
-/* ------------------------------ 搜索 ------------------------------ */
+/* ------------------------------ 树状图数据 ------------------------------ */
 
-async function doSearch(q) {
-  try {
-    const res = await fetch('/api/search?q=' + encodeURIComponent(q));
-    const data = await res.json();
-    renderSearchResults(data, q);
-  } catch {
-    hideSearch();
+const TREE_ROOT_ID = '__tree_root__';
+const TREE_STAR_LIMIT_LOCAL = 420;
+const TREE_STAR_LIMIT_USB = 180;
+const TREE_TOP_FILE_LIMIT = 200;
+const SEARCH_RESULT_LIMIT = 40;
+
+function treeNodeEnsure(id, data) {
+  let node = treeState.nodes.get(id);
+  if (!node) {
+    node = {
+      id,
+      name: '',
+      path: null,
+      parentId: null,
+      drive: '',
+      isRoot: false,
+      isDrive: false,
+      isDir: true,
+      isFile: false,
+      size: null,
+      files: null,
+      dirs: null,
+      mtime: 0,
+      source: 'base',
+      isSearchResult: false,
+      children: [],
+      depth: 0,
+      x: 0,
+      y: 0,
+    };
+    treeState.nodes.set(id, node);
+  }
+  const d = data || {};
+  if (d.name !== undefined && (!node.isDrive || !node.name)) node.name = d.name;
+  if (d.path !== undefined) node.path = d.path;
+  if (d.parentId !== undefined) node.parentId = d.parentId;
+  if (d.drive !== undefined && d.drive) node.drive = d.drive;
+  if (d.isRoot !== undefined) node.isRoot = !!d.isRoot;
+  if (d.isDrive !== undefined) node.isDrive = !!d.isDrive;
+  if (d.isDir !== undefined) node.isDir = !!d.isDir;
+  if (d.isFile !== undefined) node.isFile = !!d.isFile;
+  if (d.size !== undefined) node.size = d.size;
+  if (d.files !== undefined) node.files = d.files;
+  if (d.dirs !== undefined) node.dirs = d.dirs;
+  if (d.mtime !== undefined) node.mtime = d.mtime;
+  if (d.source !== undefined) node.source = d.source;
+  if (d.isSearchResult) node.isSearchResult = true;
+  return node;
+}
+
+function treeEnsureRoot() {
+  return treeNodeEnsure(TREE_ROOT_ID, {
+    name: '根目录',
+    path: null,
+    parentId: null,
+    isRoot: true,
+    isDrive: false,
+    isDir: true,
+    isFile: false,
+    source: 'base',
+  });
+}
+
+function treeEnsureDrive(drive) {
+  const rootPath = slashPath(drive.root || (drive.letter ? drive.letter + ':\\' : ''));
+  if (!rootPath) return null;
+  const id = pathKey(rootPath);
+  const existed = treeState.nodes.get(id);
+  const fallback = drive.removable ? '外部 U 盘' : '系统硬盘';
+  const label = [drive.letter, drive.volumeName || fallback].filter(Boolean).join(' ');
+  const node = treeNodeEnsure(id, {
+    name: existed && existed.name ? existed.name : label,
+    path: rootPath,
+    parentId: TREE_ROOT_ID,
+    drive: drive.letter,
+    isDrive: true,
+    isDir: true,
+    isFile: false,
+    files: drive.files,
+    dirs: drive.dirs,
+    size: drive.bytes,
+    source: 'base',
+  });
+  if (existed && existed.name && existed.name !== drive.letter && !existed.isSearchResult) {
+    // keep a nicer drive label once the real volume name has arrived
+    node.name = existed.name;
+  }
+  if (!node.name) node.name = label;
+  node.isDrive = true;
+  node.isDir = true;
+  node.isFile = false;
+  node.parentId = TREE_ROOT_ID;
+  return node;
+}
+
+function treeAddPath(rawPath, item, source) {
+  const parts = pathLabelParts(rawPath);
+  if (!parts.length) return null;
+  const isSearch = source === 'search';
+  let parentId = TREE_ROOT_ID;
+  let node = null;
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    const id = pathKey(part.path);
+    if (!id) continue;
+    const isLast = i === parts.length - 1;
+    const existing = treeState.nodes.get(id);
+    const driveNode = (i === 0 && /^[A-Za-z]:$/.test(part.name)) || !!(existing && existing.isDrive);
+    const driveLetter = driveNode
+      ? part.name.toUpperCase()
+      : (item && item.drive) || (node && node.drive) || '';
+    const leafIsFile = isLast && item && (item.isDir === false || item.isFile === true);
+    const name = driveNode && existing && existing.name ? existing.name : part.name;
+    node = treeNodeEnsure(id, {
+      name,
+      path: part.path,
+      parentId,
+      drive: driveLetter,
+      isDrive: driveNode,
+      isDir: !leafIsFile,
+      isFile: !!leafIsFile,
+      size: isLast && item ? item.size : undefined,
+      files: isLast && item ? item.files : undefined,
+      dirs: isLast && item ? item.dirs : undefined,
+      mtime: isLast && item ? item.mtime : undefined,
+      source: source || 'base',
+      isSearchResult: isSearch && isLast,
+    });
+    if (driveNode) {
+      node.isDrive = true;
+      node.isDir = true;
+      node.isFile = false;
+      node.parentId = TREE_ROOT_ID;
+    }
+    parentId = id;
+  }
+  return node;
+}
+
+function treeRebuildChildren() {
+  for (const node of treeState.nodes.values()) node.children = [];
+  for (const node of treeState.nodes.values()) {
+    if (!node.parentId) continue;
+    const parent = treeState.nodes.get(node.parentId);
+    if (parent) parent.children.push(node);
   }
 }
 
-function renderSearchResults(data, q) {
-  const box = $('#searchResults');
-  const dirs = data.dirs || [];
-  const files = data.files || [];
-  if (!dirs.length && !files.length) {
-    box.innerHTML = `<div class="sr-empty">没有找到包含 “${esc(q)}” 的项目</div>`;
-    box.classList.remove('hidden');
+function treeAddStarBranches(data, removable) {
+  if (!data || !Array.isArray(data.nodes) || !data.nodes.length) return;
+  const byParent = new Map();
+  for (const item of data.nodes) {
+    if (!item || !item.path) continue;
+    if (item.parent) {
+      const key = pathKey(item.parent);
+      if (!byParent.has(key)) byParent.set(key, []);
+      byParent.get(key).push(item);
+    }
+  }
+  const topLimit = removable ? 2 : 4;
+  const childLimit = removable ? 1 : 2;
+  const drives = (state.status && state.status.drives) || [];
+  for (const drive of drives) {
+    if (!!drive.removable !== !!removable) continue;
+    const rootKey = pathKey(drive.root);
+    const children = (byParent.get(rootKey) || [])
+      .filter((item) => item.path && !item.isOther)
+      .sort((a, b) => (b.size || 0) - (a.size || 0))
+      .slice(0, topLimit);
+    for (const child of children) {
+      treeAddPath(child.path, {
+        name: child.name,
+        drive: child.drive || drive.letter,
+        isDir: true,
+        size: child.size,
+        files: child.files,
+        dirs: child.dirs,
+      }, 'base');
+      const grand = (byParent.get(pathKey(child.path)) || [])
+        .filter((item) => item.path && !item.isOther)
+        .sort((a, b) => (b.size || 0) - (a.size || 0))
+        .slice(0, childLimit);
+      for (const sub of grand) {
+        treeAddPath(sub.path, {
+          name: sub.name,
+          drive: sub.drive || drive.letter,
+          isDir: true,
+          size: sub.size,
+          files: sub.files,
+          dirs: sub.dirs,
+        }, 'base');
+      }
+    }
+  }
+}
+
+function treeAddTopFiles() {
+  if (!Array.isArray(treeState.topFiles) || !treeState.topFiles.length) return;
+  const removeAt = new Map();
+  const drives = (state.status && state.status.drives) || [];
+  for (const drive of drives) removeAt.set(drive.letter, !!drive.removable);
+  const buckets = new Map();
+  for (const file of treeState.topFiles) {
+    if (!file || !file.path) continue;
+    const letter = String(file.drive || '').slice(0, 2).toUpperCase();
+    if (!buckets.has(letter)) buckets.set(letter, []);
+    buckets.get(letter).push(file);
+  }
+  for (const [letter, files] of buckets) {
+    const take = removeAt.get(letter) ? 2 : 3;
+    files
+      .slice()
+      .sort((a, b) => (b.size || 0) - (a.size || 0))
+      .slice(0, take)
+      .forEach((file) => {
+        treeAddPath(file.path, {
+          name: file.name,
+          drive: file.drive || letter,
+          isDir: false,
+          isFile: true,
+          size: file.size,
+          mtime: file.mtime || 0,
+        }, 'base');
+      });
+  }
+}
+
+function treeRebuildModel() {
+  treeState.nodes = new Map();
+  treeState.hover = null;
+  hideTreeTip();
+  const root = treeNodeEnsure(TREE_ROOT_ID, {
+    name: '根目录', path: null, parentId: null, isRoot: true, isDrive: false, isDir: true, isFile: false,
+  });
+  root.children = [];
+  const drives = ((state.status && state.status.drives) || []).slice().sort((a, b) => {
+    if (!!a.removable !== !!b.removable) return a.removable ? 1 : -1;
+    return String(a.letter).localeCompare(String(b.letter));
+  });
+  for (const drive of drives) treeEnsureDrive(drive);
+  treeAddStarBranches(treeState.starLocal, false);
+  treeAddStarBranches(treeState.starUsb, true);
+  treeAddTopFiles();
+  for (const item of searchState.results || []) {
+    if (item && item.path) treeAddPath(item.path, item, 'search');
+  }
+  if (searchState.selectedItem && searchState.selectedItem.path) {
+    treeAddPath(searchState.selectedItem.path, searchState.selectedItem, 'selected');
+  }
+  treeRebuildChildren();
+  treeState.modelVersion += 1;
+  if (state.viewTree) scheduleTreeDraw();
+}
+
+function treeDriveSignature() {
+  const drives = (state.status && state.status.drives) || [];
+  return drives
+    .map((d) => `${d.letter}:${d.removable ? 'u' : 'l'}:${d.volumeName || ''}`)
+    .sort()
+    .join('|');
+}
+
+async function treeEnsureData(force) {
+  if (!treeState.nodes.size) treeRebuildModel();
+  if (!force && treeState.loaded && Date.now() - treeState.fetchedAt < 60000) return;
+  if (treeState.loading) return treeState.loading;
+  treeState.loading = Promise.all([
+    fetch(`/api/star?scope=local&limit=${TREE_STAR_LIMIT_LOCAL}`, { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null)).catch(() => null),
+    fetch(`/api/star?scope=usb&limit=${TREE_STAR_LIMIT_USB}`, { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null)).catch(() => null),
+    fetch(`/api/top?limit=${TREE_TOP_FILE_LIMIT}`, { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null)).catch(() => null),
+  ])
+    .then(([local, usb, top]) => {
+      treeState.starLocal = local;
+      treeState.starUsb = usb;
+      treeState.topFiles = top && Array.isArray(top.files) ? top.files : [];
+      treeState.loaded = true;
+      treeState.fetchedAt = Date.now();
+      treeState.driveSig = treeDriveSignature();
+      treeRebuildModel();
+      if (state.viewTree) scheduleTreeDraw();
+    })
+    .catch(() => {
+      treeState.loaded = true;
+      treeState.fetchedAt = Date.now();
+      treeRebuildModel();
+    })
+    .finally(() => {
+      treeState.loading = null;
+    });
+  return treeState.loading;
+}
+
+function treeOnStatusChange() {
+  const sig = treeDriveSignature();
+  if (sig === treeState.driveSig) return;
+  treeState.driveSig = sig;
+  treeState.loaded = false;
+  if ((state.viewTree || searchState.phase !== 'idle') && treeState.nodes.size) {
+    treeEnsureData(true);
+  } else if (treeState.nodes.size) {
+    treeRebuildModel();
+  }
+}
+
+function searchNeedsTree() {
+  return state.viewTree || searchState.phase !== 'idle';
+}
+
+/* ------------------------------ 搜索 ------------------------------ */
+
+function scoreSearchItem(item, query) {
+  const q = String(query || '').trim().toLowerCase();
+  const name = String(item.name || '').toLowerCase();
+  const full = slashPath(item.path || '').toLowerCase();
+  const inName = name.indexOf(q);
+  let score = 0;
+  let label = '路径匹配';
+  if (name === q) {
+    score = 1200;
+    label = '完全匹配';
+  } else if (inName === 0) {
+    score = 980 - Math.min(180, (name.length - q.length) * 5);
+    label = '前缀匹配';
+  } else if (inName > 0) {
+    score = 820 - Math.min(200, inName * 7 + (name.length - q.length) * 2);
+    label = '包含匹配';
+  } else {
+    const inPath = full.indexOf(q);
+    if (inPath >= 0) {
+      score = 520 - Math.min(180, inPath * 2 + (full.length - q.length));
+      label = '路径匹配';
+    } else {
+      const tokens = q.split(/\s+/).filter(Boolean);
+      if (tokens.length > 1) {
+        const hits = tokens.filter((token) => name.includes(token) || full.includes(token)).length;
+        if (hits) {
+          score = 360 + hits * 80;
+          label = '多词匹配';
+        }
+      }
+    }
+  }
+  if (!score && !name.includes(q) && !full.includes(q)) return { score: 0, label: '' };
+  if (item.isDir) score -= 12;
+  const size = Number(item.size) || 0;
+  if (size > 0) score += Math.min(25, Math.log2(size + 2) * 0.6);
+  return { score, label };
+}
+
+function normalizeSearchResults(data, query) {
+  const combined = [];
+  for (const item of (data && data.dirs) || []) {
+    if (!item || !item.path) continue;
+    const scored = scoreSearchItem(item, query);
+    if (!scored.score) continue;
+    combined.push({
+      name: item.name || slashPath(item.path).split('/').pop() || '',
+      path: slashPath(item.path),
+      isDir: true,
+      isFile: false,
+      size: Number(item.size) || 0,
+      files: Number(item.files) || 0,
+      dirs: Number(item.dirs) || 0,
+      drive: item.drive || '',
+      mtime: 0,
+      score: scored.score,
+      matchLabel: scored.label,
+      revealed: false,
+    });
+  }
+  for (const item of (data && data.files) || []) {
+    if (!item || !item.path) continue;
+    const scored = scoreSearchItem(item, query);
+    if (!scored.score) continue;
+    combined.push({
+      name: item.name || slashPath(item.path).split('/').pop() || '',
+      path: slashPath(item.path),
+      isDir: false,
+      isFile: true,
+      size: Number(item.size) || 0,
+      files: 0,
+      dirs: 0,
+      drive: item.drive || '',
+      mtime: Number(item.mtime) || 0,
+      score: scored.score,
+      matchLabel: scored.label,
+      revealed: false,
+    });
+  }
+  const seen = new Set();
+  const unique = [];
+  for (const item of combined) {
+    const key = pathKey(item.path);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    unique.push(item);
+  }
+  unique.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    if (a.name.length !== b.name.length) return a.name.length - b.name.length;
+    return a.path.localeCompare(b.path);
+  });
+  return unique.slice(0, SEARCH_RESULT_LIMIT);
+}
+
+function updateSearchRankPanel() {
+  const panel = $('#searchRankPanel');
+  const list = $('#searchRankList');
+  const note = $('#searchRankNote');
+  if (!panel || !list) return;
+  const phase = searchState.phase;
+  const results = searchState.results;
+  const show = phase === 'searching' || phase === 'done' ||
+    (phase === 'focused' && results.length > 0 && searchState.rankVisible);
+  panel.classList.toggle('hidden', !show);
+  if (!show) return;
+  if (note) {
+    if (phase === 'searching') note.textContent = `搜索中 ${searchState.revealed}/${results.length || '…'}`;
+    else if (phase === 'done') note.textContent = results.length ? `${results.length} 个匹配` : '没有找到匹配项';
+    else note.textContent = `${results.length} 个匹配`;
+  }
+  if (!results.length) {
+    const text = phase === 'searching' ? '正在搜索…' : '没有找到匹配的文件';
+    list.innerHTML = `<div class="search-rank-empty">${esc(text)}</div>`;
     return;
   }
-  let html = '';
-  if (dirs.length) {
-    html += '<div class="sr-group">文件夹</div>';
-    html += dirs.map((d) => `
-      <div class="sr-item" data-dir="1" data-path="${esc(d.path)}" data-name="${esc(d.name)}" title="${esc(d.path)}">
-        <span class="ficon" style="width:20px;height:20px;color:${driveColor(d.drive)};background:${hexA(driveColor(d.drive), 0.13)}">${ICONS.folder}</span>
-        <span class="nm">${esc(d.path)}</span>
-        <span class="sz">${fmtBytes(d.size)}</span>
-      </div>`).join('');
+  const hoverKey = searchState.hoverPath ? pathKey(searchState.hoverPath) : '';
+  list.innerHTML = results.map((item, index) => {
+    const active = hoverKey && pathKey(item.path) === hoverKey;
+    const color = driveColor(item.drive || '?');
+    const meta = item.isDir
+      ? `文件夹 · ${fmtNum(item.files || 0)} 个文件 · ${fmtBytes(item.size)}`
+      : `文件 · ${fmtBytes(item.size)}`;
+    return `<button type="button" class="search-rank-item${active ? ' hovered' : ''}" data-search-index="${index}" title="${esc(slashPath(item.path))}">
+      <span class="sr-rank" style="color:${color}">${String(index + 1).padStart(2, '0')}</span>
+      <span class="sr-body">
+        <b>${esc(item.name)}</b>
+        <small>${esc(slashPath(item.path))}</small>
+        <em>${esc(item.matchLabel)} · ${esc(meta)}</em>
+      </span>
+    </button>`;
+  }).join('');
+}
+
+function setSearchHoverPath(path) {
+  const next = path ? slashPath(path) : null;
+  if (pathKey(searchState.hoverPath || '') === pathKey(next || '')) return;
+  searchState.hoverPath = next;
+  const hoverKey = next ? pathKey(next) : '';
+  for (const row of $$('#searchRankList .search-rank-item')) {
+    const item = searchState.results[Number(row.dataset.searchIndex)];
+    row.classList.toggle('hovered', !!(hoverKey && item && pathKey(item.path) === hoverKey));
   }
-  if (files.length) {
-    html += '<div class="sr-group">大文件</div>';
-    html += files.map((f) => `
-      <div class="sr-item" data-dir="0" data-path="${esc(f.path)}" data-name="${esc(f.name)}" data-size="${f.size}" data-drive="${esc(f.drive)}" data-mtime="${f.mtime || 0}" title="${esc(f.path)}">
-        <span class="ficon file" style="width:20px;height:20px">${ICONS.file}</span>
-        <span class="nm">${esc(f.path)}</span>
-        <span class="sz">${fmtBytes(f.size)}</span>
-      </div>`).join('');
+  redrawSearchVisuals();
+}
+
+function redrawSearchVisuals() {
+  if (state.viewTree) scheduleTreeDraw();
+}
+
+function clearSearchVisuals() {
+  searchState.litPaths = new Set();
+  searchState.hoverPath = null;
+  searchState.selectedPath = null;
+  searchState.selectedItem = null;
+  searchState.charge = null;
+  clearTimeout(searchState.chargeTimer);
+  clearTimeout(searchState.revealTimer);
+  refreshNeuralSearchOverlay();
+}
+
+function resetSearchState(clearInput) {
+  searchState.token += 1;
+  clearTimeout(searchState.revealTimer);
+  clearTimeout(searchState.chargeTimer);
+  searchState.phase = 'idle';
+  searchState.query = '';
+  searchState.results = [];
+  searchState.revealed = 0;
+  searchState.rankVisible = false;
+  clearSearchVisuals();
+  if (clearInput) {
+    const input = $('#search');
+    if (input) input.value = '';
   }
-  box.innerHTML = html;
-  box.classList.remove('hidden');
+  treeRebuildModel();
+  updateSearchRankPanel();
+  redrawSearchVisuals();
+}
+
+function searchFocusState() {
+  if (searchState.phase === 'idle' || searchState.phase === 'done') {
+    searchState.phase = 'focused';
+    redrawSearchVisuals();
+  }
+}
+
+function searchBlurState() {
+  if (searchState.phase !== 'focused') return;
+  searchState.phase = searchState.results.length ? 'done' : 'idle';
+  updateSearchRankPanel();
+  redrawSearchVisuals();
+}
+
+function searchInputChanged() {
+  const input = $('#search');
+  if (!input) return;
+  const q = input.value.trim();
+  if (!q) {
+    resetSearchState(false);
+    return;
+  }
+  searchState.token += 1;
+  clearTimeout(searchState.revealTimer);
+  clearTimeout(searchState.chargeTimer);
+  if (searchState.results.length || searchState.phase === 'searching') {
+    searchState.results = [];
+    searchState.litPaths = new Set();
+    searchState.hoverPath = null;
+    searchState.selectedPath = null;
+    searchState.selectedItem = null;
+    searchState.charge = null;
+    searchState.revealed = 0;
+    searchState.rankVisible = false;
+    refreshNeuralSearchOverlay();
+    treeRebuildModel();
+    updateSearchRankPanel();
+  }
+  searchState.phase = 'focused';
+  searchState.query = q;
+  redrawSearchVisuals();
+}
+
+function revealSearchStep(token, index) {
+  if (token !== searchState.token || searchState.phase !== 'searching') return;
+  if (index >= searchState.results.length) {
+    searchState.phase = 'done';
+    updateSearchRankPanel();
+    redrawSearchVisuals();
+    return;
+  }
+  const item = searchState.results[index];
+  item.revealed = true;
+  for (const prefix of pathPrefixes(item.path)) searchState.litPaths.add(prefix);
+  searchState.revealed = index + 1;
+  const note = $('#searchRankNote');
+  if (note) note.textContent = `搜索中 ${searchState.revealed}/${searchState.results.length}`;
+  for (const row of $$('#searchRankList .search-rank-item')) {
+    if (Number(row.dataset.searchIndex) === index) row.classList.add('revealed');
+  }
+  redrawSearchVisuals();
+  const delay = searchState.results.length > 24 ? 55 : 85;
+  searchState.revealTimer = setTimeout(() => revealSearchStep(token, index + 1), delay);
+}
+
+async function startSearch() {
+  const input = $('#search');
+  if (!input) return;
+  const q = input.value.trim();
+  if (!q) {
+    resetSearchState(true);
+    return;
+  }
+  const token = ++searchState.token;
+  clearTimeout(searchState.revealTimer);
+  clearTimeout(searchState.chargeTimer);
+  searchState.phase = 'searching';
+  searchState.query = q;
+  searchState.results = [];
+  searchState.revealed = 0;
+  searchState.rankVisible = true;
+  searchState.litPaths = new Set();
+  searchState.hoverPath = null;
+  searchState.selectedPath = null;
+  searchState.selectedItem = null;
+  searchState.charge = null;
+  refreshNeuralSearchOverlay();
+  treeRebuildModel();
+  updateSearchRankPanel();
+  redrawSearchVisuals();
+  if (state.viewTree && !treeState.loaded) treeEnsureData().catch(() => {});
+  try {
+    const res = await fetch('/api/search?q=' + encodeURIComponent(q), { cache: 'no-store' });
+    const data = await res.json();
+    if (token !== searchState.token) return;
+    if (!res.ok) throw new Error(data.error || '搜索失败');
+    searchState.results = normalizeSearchResults(data, q);
+    searchState.phase = 'searching';
+    searchState.revealed = 0;
+    treeRebuildModel();
+    refreshNeuralSearchOverlay();
+    updateSearchRankPanel();
+    redrawSearchVisuals();
+    if (!searchState.results.length) {
+      searchState.phase = 'done';
+      updateSearchRankPanel();
+      redrawSearchVisuals();
+      return;
+    }
+    revealSearchStep(token, 0);
+  } catch (err) {
+    if (token !== searchState.token) return;
+    searchState.phase = 'done';
+    searchState.results = [];
+    updateSearchRankPanel();
+    redrawSearchVisuals();
+    toast('搜索失败：' + err.message);
+  }
+}
+
+function doSearch(q) {
+  const input = $('#search');
+  if (input) input.value = q || '';
+  startSearch();
 }
 
 function hideSearch() {
-  $('#searchResults').classList.add('hidden');
+  resetSearchState(true);
 }
+
+/* ------------------------------ 树状图绘制 ------------------------------ */
+
+function treeNodeKey(node) {
+  return node && node.isRoot ? TREE_ROOT_ID : pathKey(node && node.path);
+}
+
+function treeNodeItem(node) {
+  return {
+    name: node.name,
+    path: node.path,
+    drive: node.drive,
+    isDir: !!node.isDir,
+    isFile: !!node.isFile,
+    isDrive: !!node.isDrive,
+    size: node.size,
+    files: node.files,
+    dirs: node.dirs,
+    mtime: node.mtime,
+  };
+}
+
+function startPathCharge(rawPath, item) {
+  const path = slashPath(rawPath);
+  if (!path) return;
+  const prefixes = pathPrefixes(path);
+  if (!prefixes.length) return;
+  const name = (item && item.name) || path.split('/').filter(Boolean).pop() || path;
+  const target = {
+    name,
+    path,
+    drive: (item && item.drive) || (/^[A-Za-z]:$/.test(prefixes[0].toUpperCase()) ? prefixes[0].toUpperCase() : ''),
+    isDir: !!(item && item.isDir),
+    isFile: !!(item && (item.isFile === true || item.isDir === false)),
+    size: item && item.size != null ? item.size : null,
+    files: item && item.files != null ? item.files : null,
+    dirs: item && item.dirs != null ? item.dirs : null,
+    mtime: item && item.mtime ? item.mtime : 0,
+  };
+  searchState.selectedPath = path;
+  searchState.selectedItem = target;
+  if (!treeState.nodes.has(TREE_ROOT_ID)) treeRebuildModel();
+  treeAddPath(path, target, 'selected');
+  treeRebuildChildren();
+  const charge = {
+    path,
+    keys: [TREE_ROOT_ID].concat(prefixes),
+    startedAt: performance.now(),
+    duration: 950,
+  };
+  searchState.charge = charge;
+  clearTimeout(searchState.chargeTimer);
+  searchState.chargeTimer = setTimeout(() => {
+    if (searchState.charge === charge) {
+      searchState.charge = null;
+      if (state.viewTree) scheduleTreeDraw();
+    }
+  }, 980);
+  refreshNeuralSearchOverlay();
+  if (state.viewTree) scheduleTreeDraw();
+}
+
+function setupTree() {
+  treeState.wrap = $('#treeWrap');
+  treeState.canvas = $('#treeCanvas');
+  treeState.tip = $('#treeTip');
+  if (!treeState.wrap || !treeState.canvas) return;
+  treeState.ctx = treeState.canvas.getContext('2d');
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(() => {
+      resizeTree();
+      if (state.viewTree) scheduleTreeDraw();
+    }).observe(treeState.wrap);
+  }
+  const canvas = treeState.canvas;
+  const hitAt = (event) => {
+    if (!treePrepareLayout()) return null;
+    const rect = canvas.getBoundingClientRect();
+    const x = event.clientX - rect.left;
+    const y = event.clientY - rect.top;
+    let best = null;
+    let bestDist = Infinity;
+    for (const node of treeState.nodes.values()) {
+      const d = Math.hypot(x - node.x, y - node.y);
+      const radius = node.isRoot ? 14 : node.isDrive ? 11 : 9;
+      if (d <= radius && d < bestDist) {
+        best = node;
+        bestDist = d;
+      }
+    }
+    return best;
+  };
+  canvas.addEventListener('pointermove', (event) => {
+    const node = hitAt(event);
+    treeState.hover = node;
+    if (node) showTreeTip(node, event.clientX, event.clientY);
+    else hideTreeTip();
+    scheduleTreeDraw();
+  });
+  canvas.addEventListener('mouseleave', () => {
+    treeState.hover = null;
+    hideTreeTip();
+    scheduleTreeDraw();
+  });
+  canvas.addEventListener('click', (event) => {
+    if (event.button !== 0) return;
+    const node = hitAt(event);
+    if (!node || node.isRoot) return;
+    startPathCharge(node.path, treeNodeItem(node));
+  });
+  canvas.addEventListener('dblclick', (event) => {
+    const node = hitAt(event);
+    if (!node || !node.path) return;
+    if (node.isDir || node.isDrive) loadDir(node.path);
+    else revealPath(node.path);
+  });
+  canvas.addEventListener('contextmenu', (event) => {
+    const node = hitAt(event);
+    if (!node || !node.path) return;
+    event.preventDefault();
+    revealPath(node.path);
+  });
+}
+
+function resizeTree() {
+  if (!treeState.canvas || !treeState.wrap) return;
+  const width = treeState.wrap.clientWidth || 900;
+  const height = treeState.wrap.clientHeight || 460;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  if (treeState.width === width && treeState.height === height && treeState.dpr === dpr) return;
+  treeState.width = width;
+  treeState.height = height;
+  treeState.dpr = dpr;
+  treeState.canvas.width = Math.round(width * dpr);
+  treeState.canvas.height = Math.round(height * dpr);
+  treeState.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+
+function scheduleTreeDraw() {
+  if (!state.viewTree) return;
+  if (treeState.raf) return;
+  treeState.raf = requestAnimationFrame((ts) => {
+    treeState.raf = 0;
+    drawTree(ts);
+    if (searchState.charge) scheduleTreeDraw();
+  });
+}
+
+function treePrepareLayout() {
+  const root = treeState.nodes.get(TREE_ROOT_ID);
+  if (!root) return null;
+  const W = treeState.width || treeState.wrap.clientWidth || 900;
+  const H = treeState.height || treeState.wrap.clientHeight || 460;
+  const marginX = Math.max(30, Math.min(60, W * 0.055));
+  const top = 34;
+  const bottom = 60;
+  const drives = root.children.slice().sort((a, b) => {
+    if (!!a.removable !== !!b.removable) return a.removable ? 1 : -1;
+    return String(a.drive || a.name).localeCompare(String(b.drive || b.name));
+  });
+  root._depth = 0;
+  root._leafCount = 0;
+  const maxDepthRef = { value: 0 };
+  const sortChildren = (node) => {
+    node.children.sort((a, b) => (b.size || 0) - (a.size || 0) || String(a.name).localeCompare(String(b.name)));
+    for (const child of node.children) sortChildren(child);
+  };
+  const calc = (node, depth) => {
+    node._depth = depth;
+    maxDepthRef.value = Math.max(maxDepthRef.value, depth);
+    if (!node.children.length) {
+      node._leafCount = 1;
+      return;
+    }
+    let count = 0;
+    for (const child of node.children) {
+      calc(child, depth + 1);
+      count += child._leafCount;
+    }
+    node._leafCount = count;
+  };
+  for (const drive of drives) {
+    sortChildren(drive);
+    calc(drive, 1);
+    root._leafCount += drive._leafCount;
+  }
+  let cursor = 0;
+  const assign = (node) => {
+    if (!node.children.length) {
+      node._leafStart = cursor;
+      cursor += 1;
+      return;
+    }
+    for (const child of node.children) assign(child);
+    node._leafStart = node.children[0]._leafStart;
+  };
+  for (const drive of drives) assign(drive);
+  const leafCount = Math.max(1, cursor);
+  const usable = Math.max(1, W - marginX * 2);
+  const slot = usable / leafCount;
+  const maxDepth = Math.max(1, maxDepthRef.value);
+  const levelGap = (H - top - bottom) / maxDepth;
+  const assignPos = (node) => {
+    node.x = marginX + (node._leafStart + node._leafCount / 2) * slot;
+    node.y = H - bottom - node._depth * levelGap;
+    for (const child of node.children) assignPos(child);
+  };
+  for (const drive of drives) assignPos(drive);
+  root.x = W / 2;
+  root.y = H - bottom;
+  return { root, drives, leafCount, maxDepth, width: W, height: H };
+}
+
+function activeTreePathInfo() {
+  const phase = searchState.phase;
+  const focusDim = phase === 'focused';
+  const hover = !!searchState.hoverPath;
+  const searchDim = focusDim || hover || phase === 'searching' || phase === 'done';
+  const pathSet = new Set();
+  if (hover) {
+    for (const prefix of pathPrefixes(searchState.hoverPath)) pathSet.add(prefix);
+  } else if (phase === 'searching' || phase === 'done') {
+    for (const key of searchState.litPaths) pathSet.add(key);
+    if (searchState.selectedPath && !searchState.charge) {
+      for (const prefix of pathPrefixes(searchState.selectedPath)) pathSet.add(prefix);
+    }
+  } else if (searchState.selectedPath && !searchState.charge) {
+    for (const prefix of pathPrefixes(searchState.selectedPath)) pathSet.add(prefix);
+  }
+  return { focusDim, hover, searchDim, pathSet };
+}
+
+function drawTree(ts) {
+  if (!state.viewTree) return;
+  const ctx = treeState.ctx;
+  const canvas = treeState.canvas;
+  if (!ctx || !canvas) return;
+  resizeTree();
+  const W = treeState.width;
+  const H = treeState.height;
+  const now = ts || performance.now();
+  ctx.clearRect(0, 0, W, H);
+  ctx.save();
+  ctx.strokeStyle = 'rgba(95,243,255,0.045)';
+  ctx.lineWidth = 1;
+  for (let x = 0; x < W; x += 48) {
+    ctx.beginPath();
+    ctx.moveTo(x + 0.5, 0);
+    ctx.lineTo(x + 0.5, H);
+    ctx.stroke();
+  }
+  for (let y = 0; y < H; y += 48) {
+    ctx.beginPath();
+    ctx.moveTo(0, y + 0.5);
+    ctx.lineTo(W, y + 0.5);
+    ctx.stroke();
+  }
+  ctx.restore();
+  const layout = treePrepareLayout();
+  if (!layout) return;
+  const { root, drives } = layout;
+  const visual = activeTreePathInfo();
+  const charge = searchState.charge;
+  const chargeVisible = !!charge && !visual.hover && !visual.focusDim;
+  let chargeProgress = 0;
+  let chargeEdge = -1;
+  if (chargeVisible) {
+    const duration = Math.max(1, charge.duration || 950);
+    chargeProgress = clampValue((now - charge.startedAt) / duration, 0, 1);
+    const edges = Math.max(1, charge.keys.length - 1);
+    chargeEdge = chargeProgress * edges;
+  }
+  const activeKeys = new Set(visual.pathSet);
+  const chargeKeyIndex = new Map();
+  if (charge) {
+    for (let i = 0; i < charge.keys.length; i += 1) chargeKeyIndex.set(charge.keys[i], i);
+  }
+  const isLit = (node) => {
+    if (visual.focusDim) return false;
+    const key = treeNodeKey(node);
+    if (visual.hover) return node.isRoot || activeKeys.has(key);
+    if (charge) {
+      if (chargeKeyIndex.has(key)) return chargeKeyIndex.get(key) <= chargeEdge + 0.001;
+    }
+    if (searchState.phase === 'searching' || searchState.phase === 'done') {
+      if (node.isRoot) return activeKeys.size > 0 || !!charge;
+      if (activeKeys.has(key)) return true;
+      return false;
+    }
+    if (activeKeys.has(key)) return true;
+    return node.isRoot || node.isDrive;
+  };
+
+  const edgeAlpha = (child, lit) => {
+    if (visual.focusDim) return 0.14;
+    if (visual.hover) return lit ? 0.56 : 0.12;
+    if (visual.searchDim) return lit ? 0.45 : 0.12;
+    return lit ? 0.35 : 0.17;
+  };
+  const edgeColor = (node, lit) => {
+    if (!lit || visual.focusDim) return '#58626b';
+    if (node.isRoot) return '#5ff3ff';
+    return driveColor(node.drive || '?');
+  };
+
+  const edges = [];
+  const walk = (node) => {
+    for (const child of node.children) {
+      edges.push([node, child]);
+      walk(child);
+    }
+  };
+  walk(root);
+
+  ctx.save();
+  ctx.lineWidth = 1;
+  for (const [parent, child] of edges) {
+    const childLit = isLit(child);
+    let alpha = edgeAlpha(child, childLit);
+    if (chargeVisible && chargeKeyIndex.has(treeNodeKey(child))) {
+      const childIndex = chargeKeyIndex.get(treeNodeKey(child));
+      const parentIndex = chargeKeyIndex.has(treeNodeKey(parent)) ? chargeKeyIndex.get(treeNodeKey(parent)) : -1;
+      if (parentIndex >= 0 && childIndex > chargeEdge) {
+        alpha = visual.searchDim && !visual.hover ? 0.12 : 0.17;
+      }
+    }
+    ctx.strokeStyle = hexA(edgeColor(parent.isRoot ? parent : child, childLit), alpha);
+    ctx.beginPath();
+    const midY = (parent.y + child.y) / 2;
+    ctx.moveTo(parent.x, parent.y);
+    ctx.bezierCurveTo(parent.x, midY, child.x, midY, child.x, child.y);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  if (chargeVisible) {
+    ctx.save();
+    ctx.lineCap = 'round';
+    const edgesCount = Math.max(1, charge.keys.length - 1);
+    for (let i = 0; i < charge.keys.length - 1; i += 1) {
+      const a = treeState.nodes.get(charge.keys[i]);
+      const b = treeState.nodes.get(charge.keys[i + 1]);
+      if (!a || !b) continue;
+      const local = clampValue(chargeEdge - i, 0, 1);
+      if (local <= 0) continue;
+      const midY = (a.y + b.y) / 2;
+      const tx = a.x + (b.x - a.x) * local;
+      const ty = a.y + (b.y - a.y) * local;
+      ctx.strokeStyle = hexA(driveColor(b.drive || a.drive || '?'), 0.9);
+      ctx.lineWidth = 2.2;
+      ctx.shadowColor = driveColor(b.drive || a.drive || '?');
+      ctx.shadowBlur = 14;
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.bezierCurveTo(a.x, midY, tx, midY, tx, ty);
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = '#f0fdff';
+      ctx.beginPath();
+      ctx.arc(tx, ty, local >= 1 ? 2.4 : 3.4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  const nodeOrder = [];
+  const collect = (node) => {
+    nodeOrder.push(node);
+    for (const child of node.children) collect(child);
+  };
+  collect(root);
+  ctx.save();
+  for (const node of nodeOrder) {
+    const lit = isLit(node);
+    const key = treeNodeKey(node);
+    const depth = node._depth || 0;
+    const color = node.isRoot ? '#5ff3ff' : driveColor(node.drive || '?');
+    let alpha = 0.3;
+    let fill = '#48525b';
+    if (visual.focusDim) {
+      alpha = 0.28;
+      fill = '#4a555f';
+    } else if (lit) {
+      alpha = node.isRoot || node.isDrive ? 1 : clampValue(0.96 - depth * 0.065, 0.45, 0.96);
+      fill = color;
+    } else if (visual.searchDim) {
+      alpha = 0.24;
+      fill = '#48525b';
+    } else {
+      alpha = 0.39;
+      fill = '#4d5862';
+    }
+    const radius = node.isRoot ? 9 : node.isDrive ? 7 : node.isFile ? 3.8 : 4.6;
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = fill;
+    ctx.beginPath();
+    ctx.arc(node.x, node.y, radius, 0, Math.PI * 2);
+    ctx.fill();
+    if (lit && !visual.focusDim) {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.4;
+      ctx.shadowColor = color;
+      ctx.shadowBlur = node.isRoot || node.isDrive ? 18 : 9;
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+    }
+    if (treeState.hover === node) {
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = '#f2fdff';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.arc(node.x, node.y, radius + 4, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    if (key === TREE_ROOT_ID) {
+      ctx.globalAlpha = 1;
+      ctx.font = '600 12px "Microsoft YaHei UI", "Microsoft YaHei", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = visual.focusDim ? '#6f7b85' : '#dffcff';
+      ctx.fillText('根目录', node.x, Math.min(H - 8, node.y + 25));
+    } else if (node.isDrive) {
+      ctx.globalAlpha = 1;
+      ctx.font = '600 11px "Microsoft YaHei UI", "Microsoft YaHei", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = visual.focusDim ? '#6f7b85' : driveColor(node.drive || '?');
+      const label = node.name.length > 22 ? node.name.slice(0, 21) + '…' : node.name;
+      ctx.fillText(label, node.x, Math.max(14, node.y - 15));
+    } else if (!visual.focusDim && searchState.selectedPath && treeNodeKey(node) === pathKey(searchState.selectedPath)) {
+      ctx.globalAlpha = 1;
+      ctx.font = '600 10px "Microsoft YaHei UI", "Microsoft YaHei", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#e8fdff';
+      const label = node.name.length > 28 ? node.name.slice(0, 27) + '…' : node.name;
+      ctx.fillText(label, node.x, Math.max(14, node.y - 11));
+    }
+  }
+  ctx.restore();
+  if (!drives.length) {
+    ctx.save();
+    ctx.fillStyle = 'rgba(170,195,205,0.5)';
+    ctx.font = '12px "Microsoft YaHei UI", "Microsoft YaHei", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('等待磁盘信息…', W / 2, H / 2);
+    ctx.restore();
+  }
+}
+
+function showTreeTip(node, clientX, clientY) {
+  const tip = treeState.tip;
+  if (!tip) return;
+  const item = treeNodeItem(node);
+  const format = item.isDrive ? '硬盘' : item.isDir ? '文件夹' : '文件';
+  const drive = item.drive ? `硬盘 ${item.drive}` : '';
+  tip.innerHTML =
+    `<div class="tt-name">${esc(item.name)}</div>` +
+    `<div class="tt-meta">${esc(format)}${drive ? ' · ' + esc(drive) : ''}${item.size != null ? ' · ' + fmtBytes(item.size) : ''}</div>` +
+    `<div class="tt-path">${esc(item.path ? slashPath(item.path) : '/')}</div>`;
+  tip.classList.remove('hidden');
+  const wrap = treeState.wrap.getBoundingClientRect();
+  const tw = tip.offsetWidth;
+  const th = tip.offsetHeight;
+  let x = clientX - wrap.left + 14;
+  let y = clientY - wrap.top + 14;
+  if (x + tw > wrap.width - 8) x = clientX - wrap.left - tw - 14;
+  if (y + th > wrap.height - 8) y = clientY - wrap.top - th - 14;
+  tip.style.left = Math.max(6, x) + 'px';
+  tip.style.top = Math.max(6, y) + 'px';
+}
+
+function hideTreeTip() {
+  if (treeState.tip) treeState.tip.classList.add('hidden');
+}
+
 
 /* ------------------------------ 弹窗 ------------------------------ */
 
@@ -3603,7 +5265,7 @@ function onHistoryEvent(point) {
 /* ------------------------------ 设置 / 开机自启 ------------------------------ */
 
 async function openSettings() {
-  let info = { enabled: false, supported: false, command: '', key: 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\FileScope' };
+  let info = { enabled: false, supported: false, command: '', key: 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\FileScope', position: 'top-right' };
   try {
     const res = await fetch('/api/autostart', { cache: 'no-store' });
     info = await res.json();
@@ -3615,16 +5277,39 @@ async function openSettings() {
     mem = await res.json();
   } catch {}
   const s = state.status || {};
+  const position = info.position === 'top-left' ? 'top-left' : 'top-right';
+  const textScale = getTextScalePercent();
   const body = `
     <div class="setting-row">
       <div>
         <h3>开机自启</h3>
-        <p>登录 Windows 后自动在系统托盘运行 FileScope，并在后台更新索引；不会弹出窗口。</p>
+        <p>登录 Windows 后自动以小窗模式启动 FileScope，并继续在后台更新索引。</p>
         ${info.supported ? '' : '<p style="color:var(--amber)">当前是源码运行模式，一键自启仅在打包后的 FileScope.exe 中可用。</p>'}
         <div class="setting-meta" id="autostartCommand">${esc(info.command || '未注册启动项')}</div>
       </div>
       <button class="switch ${info.enabled ? 'on' : ''}" id="autostartSwitch" role="switch"
         aria-checked="${info.enabled ? 'true' : 'false'}" ${info.supported ? '' : 'disabled'}><i></i></button>
+    </div>
+    <div class="setting-row">
+      <div>
+        <h3>开机小窗位置</h3>
+        <p>选择开机自启动后小窗停靠的屏幕角落。修改后下次开机自启动生效。</p>
+      </div>
+      <div class="position-picker" role="group" aria-label="开机小窗位置">
+        <button type="button" class="position-btn ${position === 'top-left' ? 'active' : ''}"
+          data-autostart-position="top-left" aria-pressed="${position === 'top-left' ? 'true' : 'false'}">左上角</button>
+        <button type="button" class="position-btn ${position === 'top-right' ? 'active' : ''}"
+          data-autostart-position="top-right" aria-pressed="${position === 'top-right' ? 'true' : 'false'}">右上角</button>
+      </div>
+    </div>
+    <div class="setting-row">
+      <div>
+        <h3>文字大小</h3>
+        <p>除标题类文字外，界面文字会整体放大。拖动滑块立即生效，下次启动继续使用。</p>
+        <div class="setting-meta"><span id="textSizeValue">${textScale}%</span> · 默认 110% · 标题类文字保持原样</div>
+      </div>
+      <input class="text-size-range" id="textSizeRange" type="range" min="90" max="120" step="5"
+        value="${textScale}" aria-label="文字大小">
     </div>
     <div class="setting-row">
       <div>
@@ -3680,6 +5365,37 @@ async function toggleAutostart() {
     toast(err.message);
   } finally {
     sw.disabled = false;
+  }
+}
+
+function updateAutostartPositionUI(position) {
+  for (const btn of $$('[data-autostart-position]')) {
+    const active = btn.dataset.autostartPosition === position;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  }
+}
+
+async function setAutostartPosition(position) {
+  const next = position === 'top-left' ? 'top-left' : 'top-right';
+  if (!state.autostart || state.autostart.position === next) return;
+  const buttons = $$('[data-autostart-position]');
+  for (const btn of buttons) btn.disabled = true;
+  try {
+    const res = await fetch('/api/autostart', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ position: next }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || '保存失败');
+    state.autostart = data;
+    updateAutostartPositionUI(data.position);
+    toast(`开机小窗位置已设为${data.position === 'top-left' ? '左上角' : '右上角'}`);
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    for (const btn of buttons) btn.disabled = false;
   }
 }
 
@@ -3750,7 +5466,7 @@ window.__fileScopeRevealAt = function (x, y) {
       const ny = (y - rect.top) * (neural.height / (rect.height || 1));
       let best = null;
       let bestDist = Infinity;
-      for (const node of neural.nodes) {
+      for (const node of neuralDisplayNodes()) {
         const d = Math.hypot(nx - node.cx, ny - node.cy);
         if (d < (node.rScreen || node.r) + 10 && d < bestDist) {
           best = node;
@@ -3998,6 +5714,7 @@ function drawNetSpark(history) {
 }
 
 async function refreshMemory() {
+  if (document.body.classList.contains('mini-mode')) return;
   try {
     const res = await fetch('/api/memory', { cache: 'no-store' });
     if (!res.ok) return;
@@ -4062,7 +5779,6 @@ function renderMemory(mem) {
     ramPct.textContent = pct.toFixed(1) + '%';
     ramPct.dataset.tip = `电脑运行内存已经用了 ${pct.toFixed(1)}%。`;
   }
-  renderMini();
 }
 
 function renderProcesses(p) {
@@ -4311,7 +6027,8 @@ async function fetchSystemInfo() {
 function runBoot() {
   const el = $('#bootScreen');
   if (!el) return;
-  if (new URLSearchParams(location.search).get('boot') === '0') {
+  const params = new URLSearchParams(location.search);
+  if (params.get('boot') === '0' || params.get('mini') === '1') {
     el.remove();
     return;
   }
@@ -4849,6 +6566,7 @@ function animate3D() {
 }
 
 function start3D() {
+  if (document.hidden || document.body.classList.contains('mini-mode')) return;
   if (three.raf) return;
   three.visible = true;
   three.raf = requestAnimationFrame(animate3D);
@@ -4871,6 +6589,7 @@ function schedule3D() {
 async function setViewMode(mode) {
   const use3d = mode === '3d';
   const useNeural = mode === 'neural';
+  const useTree = mode === 'tree';
   const request = ++state.viewRequest;
   if (use3d && !window.THREE) {
     try {
@@ -4886,19 +6605,23 @@ async function setViewMode(mode) {
   }
   state.view3d = use3d;
   state.viewNeural = useNeural;
-  localStorage.setItem('fs_view_mode', useNeural ? 'neural' : use3d ? '3d' : '2d');
+  state.viewTree = useTree;
+  localStorage.setItem('fs_view_mode', useNeural ? 'neural' : useTree ? 'tree' : use3d ? '3d' : '2d');
   localStorage.setItem('fs_view3d', use3d ? '1' : '0');
   const card = document.querySelector('.viz-card');
   if (card) {
     card.classList.toggle('mode-3d', use3d);
     card.classList.toggle('mode-neural', useNeural);
+    card.classList.toggle('mode-tree', useTree);
   }
-  $('#canvasWrap').classList.toggle('hidden', use3d || useNeural);
+  $('#canvasWrap').classList.toggle('hidden', use3d || useNeural || useTree);
   $('#threeWrap').classList.toggle('hidden', !use3d);
   $('#neuralWrap').classList.toggle('hidden', !useNeural);
-  $('#view2d').classList.toggle('active', !use3d && !useNeural);
+  $('#treeWrap').classList.toggle('hidden', !useTree);
+  $('#view2d').classList.toggle('active', !use3d && !useNeural && !useTree);
   $('#view3d').classList.toggle('active', use3d);
   $('#viewNeural').classList.toggle('active', useNeural);
+  $('#viewTree').classList.toggle('active', useTree);
   if (state.listing) updateHeadings();
 
   if (!use3d) stop3D();
@@ -4912,6 +6635,10 @@ async function setViewMode(mode) {
     buildNeural(true);
     startNeural();
     resizeNeural();
+  } else if (useTree) {
+    resizeTree();
+    treeEnsureData();
+    scheduleTreeDraw();
   } else {
     drawChart();
   }
@@ -4970,6 +6697,8 @@ const neural = {
   height: 0,
   dpr: 1,
   nodes: [],
+  searchNodes: [],
+  allNodes: [],
   stars: [],
   raf: 0,
   visible: false,
@@ -5012,7 +6741,7 @@ function setupNeural() {
     const y = (e.clientY - rect.top) * (neural.height / (rect.height || 1));
     let best = null;
     let bestDist = Infinity;
-    for (const node of neural.nodes) {
+    for (const node of neuralDisplayNodes()) {
       const d = Math.hypot(x - node.cx, y - node.cy);
       if (d < (node.rScreen || node.r) + 10 && d < bestDist) {
         best = node;
@@ -5081,7 +6810,7 @@ function setupNeural() {
     const y = (e.clientY - rect.top) * (neural.height / (rect.height || 1));
     let best = null;
     let bestDist = Infinity;
-    for (const node of neural.nodes) {
+    for (const node of neuralDisplayNodes()) {
       const d = Math.hypot(x - node.cx, y - node.cy);
       if (d < (node.rScreen || node.r) + 10 && d < bestDist) {
         best = node;
@@ -5101,12 +6830,12 @@ function setupNeural() {
     const item = neural.hover.item;
     if (!item || item.isOther) return;
     if (item.isDir || item.isDrive) loadDir(item.path);
-    else openFileDetail(item);
+    else startPathCharge(item.path, item);
   });
   canvas.addEventListener('dblclick', () => {
     if (!neural.hover) return;
     const item = neural.hover.item;
-    if (item && !item.isDir && !item.isDrive && !item.isOther) openPath(item.path);
+    if (item && item.path && !item.isOther) revealPath(item.path);
   });
 
   const auto = $('#starAuto');
@@ -5234,6 +6963,7 @@ function buildOverviewStar(data) {
   if (parentEl) parentEl.textContent = neural.parentName;
   neural.lastSig = `overview:${data.scope}:${data.generatedAt}:${items.length}`;
   neural.lastBuild = Date.now();
+  refreshNeuralSearchOverlay();
   if (neural.visible) startNeural();
 }
 
@@ -5358,7 +7088,143 @@ function buildNeural(force) {
   const parentEl = $('#neuralParent');
   if (parentEl) parentEl.textContent = parentName;
   renderNeuralLegend(legend);
+  refreshNeuralSearchOverlay();
   if (neural.visible) startNeural();
+}
+
+function starSearchHash(value) {
+  let h = 2166136261;
+  const text = String(value || '');
+  for (let i = 0; i < text.length; i += 1) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function starSearchPosition(parent, key, depth) {
+  const h = starSearchHash(key);
+  const angle = ((h % 3600) / 3600) * Math.PI * 2;
+  const lift = (((Math.floor(h / 3600) % 2001) / 2000) - 0.5) * 1.1;
+  if (!parent) {
+    const radius = 0.5 + Math.min(0.25, depth * 0.025);
+    return { vx: Math.cos(angle) * radius, vy: lift * 0.45, vz: Math.sin(angle) * radius };
+  }
+  const distance = 0.085 + Math.min(0.08, depth * 0.012);
+  let vx = parent.vx + Math.cos(angle) * distance;
+  let vy = parent.vy + lift * distance;
+  let vz = parent.vz + Math.sin(angle * 1.7) * distance;
+  const length = Math.hypot(vx, vy, vz);
+  if (length > 1.16) {
+    const k = 1.16 / length;
+    vx *= k; vy *= k; vz *= k;
+  }
+  return { vx, vy, vz };
+}
+
+function refreshNeuralSearchOverlay() {
+  const base = Array.isArray(neural.nodes) ? neural.nodes : [];
+  const baseMap = new Map();
+  for (const node of base) {
+    if (node && node.item && node.item.path) baseMap.set(pathKey(node.item.path), node);
+  }
+  const overlay = [];
+  const overlayMap = new Map();
+  const targets = [];
+  if (searchState.selectedItem && searchState.selectedItem.path) targets.push(searchState.selectedItem);
+  for (const item of searchState.results || []) {
+    if (item && item.path) targets.push(item);
+  }
+  const seenTargets = new Set();
+  for (const target of targets) {
+    const targetKey = pathKey(target.path);
+    if (!targetKey || seenTargets.has(targetKey)) continue;
+    seenTargets.add(targetKey);
+    const parts = pathLabelParts(target.path);
+    let parent = null;
+    for (let i = 0; i < parts.length; i += 1) {
+      const part = parts[i];
+      const key = pathKey(part.path);
+      let node = baseMap.get(key) || overlayMap.get(key) || null;
+      const isLast = i === parts.length - 1;
+      const isFile = isLast && target.isDir === false;
+      if (!node) {
+        const isDrive = i === 0 && /^[A-Za-z]:$/.test(part.name);
+        const drive = isDrive ? part.name.toUpperCase() : (target.drive || '');
+        const pos = starSearchPosition(parent, key, i);
+        node = {
+          item: {
+            name: part.name,
+            path: part.path,
+            size: isLast ? target.size : null,
+            files: isLast ? target.files : null,
+            dirs: isLast ? target.dirs : null,
+            drive,
+            depth: i,
+            isDir: !isFile,
+            isDrive,
+            isFile,
+          },
+          depth: i,
+          shape: isFile ? 2 : 7,
+          color: driveColor(drive || '?'),
+          vx: pos.vx,
+          vy: pos.vy,
+          vz: pos.vz,
+          r: isFile ? 2.1 : 2.8,
+          glow: 1,
+          dustCount: 0,
+          phase: (starSearchHash(key) % 1000) / 1000,
+          cx: 0,
+          cy: 0,
+          cz: 0,
+          scale: 1,
+          searchOverlay: true,
+        };
+        overlay.push(node);
+        overlayMap.set(key, node);
+      }
+      parent = node;
+    }
+  }
+  neural.searchNodes = overlay;
+  neural.allNodes = base.concat(overlay);
+  neural.hover = null;
+  hideNeuralTip();
+}
+
+function neuralDisplayNodes() {
+  return neural.allNodes && neural.allNodes.length ? neural.allNodes : neural.nodes;
+}
+
+function starSearchVisualState() {
+  const phase = searchState.phase;
+  const focusDim = phase === 'focused';
+  const hover = !!searchState.hoverPath;
+  const searchDim = focusDim || hover || phase === 'searching' || phase === 'done';
+  const activeKeys = new Set();
+  if (focusDim) return { focusDim, hover, searchDim, activeKeys };
+  if (hover) {
+    for (const key of pathPrefixes(searchState.hoverPath)) activeKeys.add(key);
+    return { focusDim, hover, searchDim, activeKeys };
+  }
+  if (phase === 'searching' || phase === 'done') {
+    for (const key of searchState.litPaths) activeKeys.add(key);
+  }
+  if (searchState.selectedPath && !searchState.charge) {
+    for (const key of pathPrefixes(searchState.selectedPath)) activeKeys.add(key);
+  }
+  if (searchState.charge) {
+    const duration = Math.max(1, searchState.charge.duration || 950);
+    const progress = clampValue((performance.now() - searchState.charge.startedAt) / duration, 0, 1);
+    const keys = searchState.charge.keys || [];
+    const edges = Math.max(1, keys.length - 1);
+    const reached = progress * edges;
+    for (let i = 1; i < keys.length; i += 1) {
+      if (i <= reached + 0.001) activeKeys.add(keys[i]);
+    }
+  }
+  return { focusDim, hover, searchDim, activeKeys };
 }
 
 function renderNeuralLegend(entries) {
@@ -5376,6 +7242,7 @@ function renderNeuralLegend(entries) {
 }
 
 function startNeural() {
+  if (document.hidden || document.body.classList.contains('mini-mode')) return;
   resizeNeural();
   if (!neural.visible) {
     neural.visible = true;
@@ -5463,7 +7330,7 @@ function animateNeural(ts) {
   ctx.fillText(name.length > 24 ? name.slice(0, 22) + '…' : name, cx, cy + 34);
   ctx.restore();
 
-  for (const node of neural.nodes) {
+  for (const node of allNodes) {
     const angle = node.angle + neural.time * 0.000018;
     const radius = inner + (maxR - inner) * node.normalized;
     const breathe = 1 + Math.sin(neural.time * 0.0007 + node.phase * Math.PI * 2) * 0.018;
@@ -5558,6 +7425,9 @@ function drawStar3D() {
     const s = 1 - z2 * 0.28;
     return { x: cx + x1 * maxR * s * zoom, y: cy + y1 * maxR * s * zoom, z: z2, s };
   };
+  const allNodes = neuralDisplayNodes();
+  const searchVisual = starSearchVisualState();
+  const backgroundDim = searchVisual.searchDim ? 0.34 : 1;
 
   ctx.clearRect(0, 0, W, H);
   const glow = ctx.createRadialGradient(cx, cy, 8, cx, cy, maxR * 1.4);
@@ -5570,13 +7440,14 @@ function drawStar3D() {
   for (const s of neural.stars) {
     const p = project(s.x * 1.2, s.y * 1.2, s.z * 1.2);
     const tw = 0.15 + 0.6 * Math.abs(Math.sin(neural.time * 0.001 + s.p));
-    ctx.fillStyle = `rgba(190,240,250,${(0.05 + tw * 0.18) * (1 - p.z * 0.22)})`;
+    ctx.fillStyle = `rgba(190,240,250,${(0.05 + tw * 0.18) * (1 - p.z * 0.22) * backgroundDim})`;
     ctx.beginPath();
     ctx.arc(p.x, p.y, s.r * (0.65 + p.s * 0.6), 0, Math.PI * 2);
     ctx.fill();
   }
 
   ctx.save();
+  ctx.globalAlpha = backgroundDim;
   ctx.setLineDash([2, 8]);
   ctx.lineWidth = 0.8;
   const rings = [
@@ -5654,7 +7525,7 @@ function drawStar3D() {
   }
   ctx.restore();
 
-  for (const node of neural.nodes) {
+  for (const node of allNodes) {
     const wobble = 1 + Math.sin(neural.time * 0.0008 + node.phase * Math.PI * 2) * 0.012;
     const p = project(node.vx * wobble, node.vy * wobble, node.vz * wobble);
     node.cx = p.x;
@@ -5664,17 +7535,19 @@ function drawStar3D() {
     node.rScreen = Math.max(1.6, node.r * (0.5 + p.s * 0.55) * (0.85 + zoom * 0.15));
   }
 
-  const ordered = neural.nodes.slice().sort((a, b) => b.cz - a.cz);
+  const ordered = allNodes.slice().sort((a, b) => b.cz - a.cz);
 
-  if (neural.nodes.length > 1) {
-    const step = Math.max(1, Math.floor(neural.nodes.length / 76));
+  if (allNodes.length > 1) {
+    const step = Math.max(1, Math.floor(allNodes.length / 76));
     ctx.save();
     ctx.lineWidth = 0.55;
-    for (let i = 0; i < neural.nodes.length; i += step) {
-      const a = neural.nodes[i];
-      const b = neural.nodes[(i + step * 2) % neural.nodes.length];
-      const alpha = 0.018 + (1 - (a.cz + 1) / 2) * 0.045;
-      ctx.strokeStyle = i % 3 === 0 ? `rgba(139,255,192,${alpha})` : `rgba(95,243,255,${alpha * 0.8})`;
+    for (let i = 0; i < allNodes.length; i += step) {
+      const a = allNodes[i];
+      const b = allNodes[(i + step * 2) % allNodes.length];
+      const alpha = (0.018 + (1 - (a.cz + 1) / 2) * 0.045) * (searchVisual.searchDim ? 0.35 : 1);
+      ctx.strokeStyle = searchVisual.searchDim
+        ? `rgba(92,106,116,${alpha})`
+        : i % 3 === 0 ? `rgba(139,255,192,${alpha})` : `rgba(95,243,255,${alpha * 0.8})`;
       ctx.beginPath();
       ctx.moveTo(a.cx, a.cy);
       ctx.lineTo(b.cx, b.cy);
@@ -5712,34 +7585,43 @@ function drawStar3D() {
     const y = node.cy;
     const depthAlpha = 0.24 + (1 - (node.cz + 1) / 2) * 0.76;
     const isHover = node === neural.hover;
+    const nodeKey = node.item && node.item.path ? pathKey(node.item.path) : '';
+    const inActive = !!nodeKey && searchVisual.activeKeys.has(nodeKey);
+    const dimNode = searchVisual.focusDim || (searchVisual.searchDim && !inActive);
+    const nodeColor = dimNode ? '#56616b' : node.color;
+    const lineAlpha = dimNode ? 0.07 : inActive ? 0.6 : isHover ? 0.6 : 0.16;
+    const nodeAlpha = dimNode ? 0.15 : inActive ? 1 : depthAlpha;
     ctx.save();
     ctx.globalAlpha = depthAlpha * (node.glow || 1);
-    ctx.strokeStyle = hexA(node.color, isHover ? 0.6 : 0.16);
-    ctx.lineWidth = isHover ? 1.4 : 0.7;
+    ctx.globalAlpha = (dimNode ? 0.28 : 1) * (node.glow || 1);
+    ctx.strokeStyle = hexA(nodeColor, isHover || inActive ? 0.65 : lineAlpha);
+    ctx.lineWidth = isHover || inActive ? 1.4 : 0.7;
     ctx.beginPath();
     ctx.moveTo(cx, cy);
     ctx.lineTo(x, y);
     ctx.stroke();
-    const t = (neural.time * 0.0002 + node.phase) % 1;
-    ctx.fillStyle = hexA(node.color, 0.4);
-    ctx.beginPath();
-    ctx.arc(cx + (x - cx) * t, cy + (y - cy) * t, 1.2, 0, Math.PI * 2);
-    ctx.fill();
+    if (!dimNode) {
+      const t = (neural.time * 0.0002 + node.phase) % 1;
+      ctx.fillStyle = hexA(nodeColor, inActive ? 0.7 : 0.4);
+      ctx.beginPath();
+      ctx.arc(cx + (x - cx) * t, cy + (y - cy) * t, 1.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
     ctx.restore();
 
-    if (node.item.isDir || node.item.isDrive) {
+    if (!dimNode && (node.item.isDir || node.item.isDrive)) {
       const files = node.item.files || 0;
       const satellites = Math.min(9, Math.max(2, Math.ceil(Math.log10(files + 2) * 3)));
       ctx.save();
       ctx.globalAlpha = depthAlpha * 0.8 * (node.glow || 1);
       for (let s = 0; s < satellites; s += 1) {
         const sa = (s / satellites) * Math.PI * 2 + neural.time * 0.00012;
-        ctx.strokeStyle = hexA(node.color, 0.2);
+        ctx.strokeStyle = hexA(nodeColor, 0.2);
         ctx.beginPath();
         ctx.moveTo(x, y);
         ctx.lineTo(x + Math.cos(sa) * (node.rScreen + 9), y + Math.sin(sa) * (node.rScreen + 9));
         ctx.stroke();
-        ctx.fillStyle = hexA(node.color, 0.5);
+        ctx.fillStyle = hexA(nodeColor, 0.5);
         ctx.beginPath();
         ctx.arc(x + Math.cos(sa) * (node.rScreen + 9), y + Math.sin(sa) * (node.rScreen + 9), 0.9, 0, Math.PI * 2);
         ctx.fill();
@@ -5747,7 +7629,7 @@ function drawStar3D() {
       ctx.restore();
     }
 
-    if (node.dustCount) {
+    if (!dimNode && node.dustCount) {
       ctx.save();
       ctx.globalAlpha = depthAlpha * 0.6;
       ctx.fillStyle = '#bdefff';
@@ -5765,12 +7647,15 @@ function drawStar3D() {
 
     const hr = isHover ? node.rScreen * 1.35 : node.rScreen;
     ctx.save();
-    ctx.globalAlpha = (isHover ? 1 : depthAlpha) * (node.glow || 1);
-    drawNeuralShape(ctx, node.shape, x, y, hr, neural.time * 0.0002 + node.phase * Math.PI, node.color);
+    ctx.globalAlpha = (isHover || inActive ? 1 : nodeAlpha) * (node.glow || 1);
+    drawNeuralShape(ctx, node.shape, x, y, hr, neural.time * 0.0002 + node.phase * Math.PI, nodeColor);
     ctx.restore();
   }
 
+  ctx.save();
+  ctx.globalAlpha = searchVisual.searchDim ? 0.28 : 1;
   drawNeuralGeometry(ctx, W, H, neural.time);
+  ctx.restore();
 }
 
 function drawNeuralGeometry(ctx, W, H, t) {
@@ -5879,10 +7764,11 @@ function showNeuralTip(node, clientX, clientY) {
   if (!tip) return;
   const item = node.item;
   const format = item.isDir || item.isDrive ? '文件夹' : `.${neuralExt(item.name)}`;
+  const driveText = item.drive ? ` · 硬盘 ${item.drive}` : '';
   tip.innerHTML =
     `<div class="nt-name">${esc(item.name)}</div>` +
-    `<div class="nt-meta">${esc(format)} · ${fmtBytes(item.size)}</div>` +
-    `<div class="nt-path">${esc(item.path || '')}</div>`;
+    `<div class="nt-meta">${esc(format)} · ${fmtBytes(item.size)}${esc(driveText)}</div>` +
+    `<div class="nt-path">${esc(item.path ? slashPath(item.path) : '')}</div>`;
   tip.classList.remove('hidden');
   const wrap = neural.wrap.getBoundingClientRect();
   let x = clientX - wrap.left + 14;
@@ -5904,6 +7790,16 @@ function hideNeuralTip() {
 
 const ambient = { canvas: null, ctx: null, shapes: [], w: 0, h: 0, raf: 0, last: 0, reduced: false };
 
+function startAmbient() {
+  if (!ambient.canvas || !ambient.ctx || ambient.reduced || ambient.raf || document.hidden) return;
+  ambient.raf = requestAnimationFrame(animateAmbient);
+}
+
+function stopAmbient() {
+  if (ambient.raf) cancelAnimationFrame(ambient.raf);
+  ambient.raf = 0;
+}
+
 function setupAmbient() {
   ambient.canvas = $('#ambientCanvas');
   if (!ambient.canvas) return;
@@ -5924,7 +7820,7 @@ function setupAmbient() {
       color: PALETTE[i % PALETTE.length],
     });
   }
-  if (!ambient.reduced) ambient.raf = requestAnimationFrame(animateAmbient);
+  if (!ambient.reduced) startAmbient();
   else drawAmbient(performance.now());
 }
 

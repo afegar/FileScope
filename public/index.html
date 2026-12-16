@@ -7,6 +7,14 @@
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230d1524'/%3E%3Crect x='12' y='14' width='18' height='14' rx='3' fill='%234f8cff'/%3E%3Crect x='33' y='14' width='19' height='22' rx='3' fill='%23a06bff'/%3E%3Crect x='12' y='31' width='18' height='19' rx='3' fill='%232fc7a6'/%3E%3Crect x='33' y='39' width='19' height='11' rx='3' fill='%23ffb02e'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="/style.css">
 <link rel="stylesheet" href="/cyber.css">
+<script>
+try {
+  const savedScale = Number(localStorage.getItem('fs_text_scale'));
+  if (Number.isFinite(savedScale) && savedScale >= 90 && savedScale <= 120) {
+    document.documentElement.style.setProperty('--text-scale', String(savedScale / 100));
+  }
+} catch {}
+</script>
 </head>
 <body>
 <canvas id="ambientCanvas" aria-hidden="true"></canvas>
@@ -102,6 +110,21 @@
   </div>
 </header>
 
+<div class="mode-bar" id="modeBar">
+  <div class="mode-slider" id="modeSlider" role="slider" tabindex="0" aria-label="界面模式" aria-valuemin="0" aria-valuemax="2" aria-valuenow="1" aria-valuetext="普通模式">
+    <div class="mode-track" id="modeTrack">
+      <div class="mode-thumb" id="modeThumb"></div>
+      <span class="mode-option" data-mode="edit">编辑模式</span>
+      <span class="mode-option active" data-mode="normal">普通模式</span>
+      <span class="mode-option" data-mode="view">查看模式</span>
+    </div>
+  </div>
+  <button class="mode-settings-btn" id="btnSettingsTop" type="button" title="设置" aria-label="设置">
+    <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 2.8v2.4M12 18.8v2.4M2.8 12h2.4M18.8 12h2.4M5.5 5.5l1.7 1.7M16.8 16.8l1.7 1.7M18.5 5.5l-1.7 1.7M7.2 16.8l-1.7 1.7" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+    <span>设置</span>
+  </button>
+</div>
+
 <div class="module-edit-bar hidden" id="moduleEditBar">
   <button class="all-modules-btn" id="btnAllModules" type="button">所有模块</button>
   <button class="request-module-btn" id="btnRequestModule" type="button">没有想要的模块？</button>
@@ -120,48 +143,33 @@
 
 <div class="mini-panel hidden" id="miniPanel">
   <div class="mini-head">
-    <div class="mini-brand"><span class="mini-dot"></span> FILESCOPE <small>小窗模式</small></div>
-    <span class="mini-time" id="miniTime">—</span>
+    <div class="mini-brand">FILESCOPE <small>小窗模式</small></div>
     <button class="mini-restore" id="btnMiniRestore" type="button">还原窗口</button>
   </div>
-  <div class="mini-grid">
-    <div class="mini-block mini-total">
-      <span class="mini-label">已索引大小</span>
-      <b class="mini-big" id="miniTotal">—</b>
-      <small><span id="miniFiles">—</span> 个文件</small>
-    </div>
-    <div class="mini-block">
-      <span class="mini-label">本地磁盘 / U 盘</span>
-      <b id="miniDrives">—</b>
-      <small><span id="miniUsb">0</span> 个外部 U 盘</small>
-    </div>
-    <div class="mini-block">
-      <span class="mini-label">网络吞吐</span>
-      <b class="mini-net">↓ <span id="miniNetDown">—</span></b>
-      <small>↑ <span id="miniNetUp">—</span></small>
-    </div>
-    <div class="mini-block">
-      <span class="mini-label">系统运行内存</span>
-      <b id="miniMem">—</b>
-      <div class="mini-bar"><i id="miniMemBar"></i></div>
-      <small id="miniMemSub">—</small>
-    </div>
-    <div class="mini-block mini-proc">
-      <span class="mini-label">占用运行内存最多</span>
-      <b id="miniProc">—</b>
-      <small id="miniProcSub">—</small>
-    </div>
-    <div class="mini-block mini-usb">
-      <span class="mini-label">外部 U 盘状态</span>
-      <b id="miniUsbInfo">未连接</b>
-      <small id="miniUsbSub">插入后自动识别</small>
-    </div>
-  </div>
-  <div class="mini-foot">
-    <span id="miniScan">实时监控中</span>
-    <span>拖拽图表旋转 · 滚轮缩放</span>
+  <div class="mini-modules">
+    <section class="mini-module mini-module-local">
+      <div class="mini-module-head">
+        <span class="mini-module-title">系统硬盘</span>
+        <span class="mini-module-count" id="miniLocalCount">—</span>
+      </div>
+      <div class="mini-drive-list" id="miniLocalList">
+        <div class="mini-empty">正在读取磁盘信息…</div>
+      </div>
+    </section>
+    <section class="mini-module mini-module-usb">
+      <div class="mini-module-head">
+        <span class="mini-module-title">外部 U 盘</span>
+        <span class="mini-module-count" id="miniUsbCount">—</span>
+      </div>
+      <div class="mini-drive-list" id="miniUsbList">
+        <div class="mini-empty">正在读取磁盘信息…</div>
+      </div>
+    </section>
   </div>
 </div>
+
+<div class="view-stage" id="viewStage">
+<div class="view-content" id="viewContent">
 
 <div class="scanstrip" id="scanstrip">
   <span class="pulse"></span>
@@ -289,18 +297,18 @@
       </div>
     </div>
 
-    <div class="global-search" id="globalSearch">
-      <span class="global-search-label">文件搜索</span>
-      <div class="search">
-        <svg class="search-icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M16.5 16.5 21 21" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-        <input id="search" type="search" placeholder="搜索文件 / 文件夹 / 路径…" title="按 Ctrl+F 快速搜索" autocomplete="off" spellcheck="false">
-        <span class="search-key">Ctrl+F</span>
-        <div class="search-results hidden" id="searchResults"></div>
-      </div>
-      <span class="global-search-hint">输入名称即可搜索 · 结果点击直接进入</span>
-    </div>
-
     <div class="viz-card" id="vizCard" data-module-id="viz">
+      <div class="global-search viz-search" id="globalSearch">
+        <span class="global-search-label">文件搜索</span>
+        <div class="search">
+          <svg class="search-icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M16.5 16.5 21 21" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+          <input id="search" type="search" placeholder="搜索文件 / 文件夹 / 路径…" title="按 Ctrl+F 快速搜索，按回车开始" autocomplete="off" spellcheck="false">
+          <button class="search-go" id="searchGo" type="button" title="开始搜索" aria-label="开始搜索">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M16 16l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+        <span class="global-search-hint">回车或点击放大镜开始搜索</span>
+      </div>
       <div class="viz-head">
         <div>
           <h2 id="vizTitle">磁盘总览</h2>
@@ -311,6 +319,7 @@
             <button type="button" id="view2d" data-view="2d" class="active" title="平面树图">平面</button>
             <button type="button" id="view3d" data-view="3d" title="立体视图">立体</button>
             <button type="button" id="viewNeural" data-view="neural" title="三维星图">星图</button>
+            <button type="button" id="viewTree" data-view="tree" title="树状图">树状图</button>
           </div>
           <div class="chart-zoom" title="滚轮缩放 · 拖动平移">
             <button class="icon-btn" id="zoomOut" type="button" title="缩小">−</button>
@@ -320,6 +329,8 @@
           <div class="legend" id="legend"></div>
         </div>
       </div>
+      <div class="viz-workbench" id="vizWorkbench">
+        <div class="viz-stage" id="vizStage">
       <div class="canvas-wrap" id="canvasWrap">
         <canvas id="treemap"></canvas>
         <div class="tooltip hidden" id="tooltip"></div>
@@ -351,6 +362,25 @@
         </div>
         <div class="neural-legend" id="neuralLegend"></div>
         <div class="neural-tip hidden" id="neuralTip"></div>
+      </div>
+      <div class="tree-wrap hidden" id="treeWrap">
+        <canvas id="treeCanvas"></canvas>
+        <div class="tree-hud">
+          <span class="tree-hud-root">根目录</span>
+          <span class="tree-hint">悬停查看路径 · 左键点亮路径 · 双击/右键定位</span>
+        </div>
+        <div class="tree-tip hidden" id="treeTip"></div>
+      </div>
+        </div>
+        <aside class="search-rank-panel hidden" id="searchRankPanel">
+          <div class="search-rank-head">
+            <div>
+              <b>匹配排行</b>
+              <small id="searchRankNote">—</small>
+            </div>
+          </div>
+          <div class="search-rank-list" id="searchRankList"></div>
+        </aside>
       </div>
     </div>
 
@@ -577,6 +607,9 @@
     </section>
   </section>
 </main>
+</div>
+<div class="view-shield hidden" id="viewShield" aria-hidden="true"></div>
+</div>
 
 <div class="modal hidden" id="modal">
   <div class="modal-backdrop" data-close></div>
@@ -611,7 +644,7 @@
         <li><b>数据在本机：</b>扫描结果只保存在本机，不上传服务器；本地服务只监听 127.0.0.1。</li>
         <li><b>风险自担：</b>请先备份重要文件；因使用本软件造成的数据丢失或其他损失，由使用者自行承担。</li>
       </ul>
-      <p class="ai-notice-foot">完整说明见程序目录下的 README.md、AI_DISCLOSURE.md。<br>版本 1.5.7 · 2026-12</p>
+<p class="ai-notice-foot">完整说明见程序目录下的 README.md、AI_DISCLOSURE.md。<br>版本 1.8.0 · 2026-12</p>
     </div>
   </div>
 </div>

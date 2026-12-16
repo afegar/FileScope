@@ -30,6 +30,24 @@ if (-not $SkipZip) {
   Copy-Item (Join-Path $root "public\*") (Join-Path $appStage "public") -Recurse -Force
   Copy-Item (Join-Path $root "runtime\node.exe") (Join-Path $nodeStage "node.exe") -Force
 
+  $samplerSource = Join-Path $build "ProcessSampler.cs"
+  $samplerExe = Join-Path $appStage "FileScopeSampler.exe"
+  $samplerArgs = @(
+    "/nologo",
+    "/target:exe",
+    "/optimize+",
+    "/platform:anycpu",
+    "/out:$samplerExe",
+    "/r:System.dll",
+    "/r:System.Core.dll",
+    "/r:System.Management.dll",
+    "/r:System.Web.dll",
+    "/r:System.Web.Extensions.dll",
+    $samplerSource
+  )
+  & $csc $samplerArgs
+  if ($LASTEXITCODE -ne 0) { throw "进程采样器编译失败，退出码 $LASTEXITCODE" }
+
   Add-Type -AssemblyName System.IO.Compression.FileSystem
   foreach ($pair in @(@($appStage, $appZip), @($nodeStage, $nodeZip))) {
     $src = $pair[0]; $dst = $pair[1]

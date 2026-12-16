@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FileScope · 小窗</title>
+<link rel="stylesheet" href="/mini.css">
+</head>
+<body>
+<div class="mini-panel" id="miniPanel">
+  <div class="mini-head">
+    <div class="mini-brand">FILESCOPE <small>小窗模式</small></div>
+    <button class="mini-restore" id="miniRestore" type="button">还原窗口</button>
+  </div>
+  <div class="mini-modules">
+    <section class="mini-module mini-module-local">
+      <div class="mini-module-head">
+        <span class="mini-module-title">系统硬盘</span>
+        <span class="mini-module-count" id="miniLocalCount">—</span>
+      </div>
+      <div class="mini-drive-list" id="miniLocalList">
+        <div class="mini-empty">正在读取磁盘信息…</div>
+      </div>
+    </section>
+    <section class="mini-module mini-module-usb">
+      <div class="mini-module-head">
+        <span class="mini-module-title">外部 U 盘</span>
+        <span class="mini-module-count" id="miniUsbCount">—</span>
+      </div>
+      <div class="mini-drive-list" id="miniUsbList">
+        <div class="mini-empty">正在读取磁盘信息…</div>
+      </div>
+    </section>
+  </div>
+</div>
+<script src="/mini.js"></script>
+</body>
+</html>

@@ -27,11 +27,12 @@ const CONCURRENCY = Math.max(6, Math.min(64, Number(process.env.FILE_SCOPE_CONCU
 const STAT_CHUNK = Math.max(8, Math.min(32, Math.ceil(CONCURRENCY / 2)));
 const TOP_FILES_MAX = 1200;
 const LIST_LIMIT = 1500;
-const APP_VERSION = '1.5.7';
+const APP_VERSION = '1.8.0';
 
 const STATE_DIR = process.env.FILE_SCOPE_STATE_DIR || path.join(__dirname, 'data');
 const DATA_DIR = process.env.FILE_SCOPE_DATA_DIR || STATE_DIR;
 const LAUNCHER_EXE = process.env.FILE_SCOPE_EXE || '';
+const NATIVE_SAMPLER = path.join(__dirname, 'FileScopeSampler.exe');
 const APP_MEMORY_FILE = path.join(DATA_DIR, 'app-memory-history.json');
 const APP_MEMORY_WINDOW_MS = 7 * 24 * 3600 * 1000;
 const APP_MEMORY_SAMPLE_MS = 60 * 1000;
@@ -172,6 +173,10 @@ let netSnapshot = {
 let procChild = null;
 let procRestartTimer = null;
 let procStopping = false;
+let uiMode = 'mini';
+let networkTimer = null;
+let processSamplerAllowed = false;
+let nativeSamplerFailed = false;
 let procPrev = new Map();
 let procSnapshot = {
   at: 0,
@@ -603,9 +608,37 @@ foreach ($ld in (Get-CimInstance Win32_LogicalDisk)) {
 $out | ConvertTo-Json -Compress
 `;
 
+function applyDriveMetaRows(map, rawRows) {
+  let rows = rawRows;
+  if (!Array.isArray(rows)) rows = rows ? [rows] : [];
+  for (const row of rows) {
+    const letter = String(row.letter || '').toUpperCase();
+    if (!/^[A-Z]:$/.test(letter)) continue;
+    const bus = String(row.bus || '');
+    map.set(letter, {
+      letter,
+      driveType: Number(row.driveType) || 0,
+      bus,
+      removable: bus.toLowerCase() === 'usb' || Number(row.driveType) === 2,
+      volumeName: String(row.volume || ''),
+      size: Number(row.size) || 0,
+      free: Number(row.free) || 0,
+    });
+  }
+  return map;
+}
+
 function queryDriveMeta() {
   const map = new Map();
   if (process.platform !== 'win32') return map;
+  if (fs.existsSync(NATIVE_SAMPLER)) {
+    try {
+      const r = spawnSync(NATIVE_SAMPLER, ['--drives'], { encoding: 'utf8', windowsHide: true, timeout: 4000 });
+      if (r.status === 0 && r.stdout) {
+        return applyDriveMetaRows(map, JSON.parse(r.stdout.trim() || '[]'));
+      }
+    } catch {}
+  }
   try {
     const encoded = Buffer.from(DRIVE_META_SCRIPT, 'utf16le').toString('base64');
     const r = spawnSync(
@@ -614,22 +647,7 @@ function queryDriveMeta() {
       { encoding: 'utf8', windowsHide: true, timeout: 12000 }
     );
     if (r.status !== 0 || !r.stdout) return map;
-    let rows = JSON.parse(r.stdout.trim() || '[]');
-    if (!Array.isArray(rows)) rows = [rows];
-    for (const row of rows) {
-      const letter = String(row.letter || '').toUpperCase();
-      if (!/^[A-Z]:$/.test(letter)) continue;
-      const bus = String(row.bus || '');
-      map.set(letter, {
-        letter,
-        driveType: Number(row.driveType) || 0,
-        bus,
-        removable: bus.toLowerCase() === 'usb' || Number(row.driveType) === 2,
-        volumeName: String(row.volume || ''),
-        size: Number(row.size) || 0,
-        free: Number(row.free) || 0,
-      });
-    }
+    return applyDriveMetaRows(map, JSON.parse(r.stdout.trim() || '[]'));
   } catch {}
   return map;
 }
@@ -1489,7 +1507,7 @@ function searchNodes(q) {
   const files = topHeap
     .list()
     .filter((f) => f.name.toLowerCase().includes(needle))
-    .slice(0, 20);
+    .slice(0, 80);
   return { dirs: dirs.slice(0, 30), files };
 }
 
@@ -1673,6 +1691,32 @@ function historyPayload(hours) {
 
 const AUTOSTART_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run';
 const AUTOSTART_NAME = 'FileScope';
+const AUTOSTART_POSITION_FILE = path.join(DATA_DIR, 'autostart-position.txt');
+const DEFAULT_AUTOSTART_POSITION = 'top-right';
+
+function readAutostartPosition() {
+  try {
+    const value = fs.readFileSync(AUTOSTART_POSITION_FILE, 'utf8').trim().toLowerCase();
+    if (value === 'top-left' || value === 'top-right') return value;
+  } catch {}
+  return DEFAULT_AUTOSTART_POSITION;
+}
+
+function normalizeAutostartPosition(value) {
+  const position = String(value || '').trim().toLowerCase();
+  if (position === 'top-left' || position === 'top-right') return position;
+  throw httpError(400, '小窗位置只能是 top-left 或 top-right');
+}
+
+function setAutostartPosition(value) {
+  const position = normalizeAutostartPosition(value);
+  try {
+    fs.writeFileSync(AUTOSTART_POSITION_FILE, position, 'utf8');
+  } catch (err) {
+    throw httpError(500, '保存小窗位置失败：' + err.message);
+  }
+  return position;
+}
 
 function decodeRegOutput(buf) {
   if (!buf) return '';
@@ -1697,12 +1741,15 @@ function autostartInfo() {
       if (m) command = m[1].trim();
     }
   } catch {}
+  const position = readAutostartPosition();
   return {
     enabled: !!command,
     command,
     supported: !!LAUNCHER_EXE,
     target: LAUNCHER_EXE || '',
     key: AUTOSTART_KEY + '\\' + AUTOSTART_NAME,
+    position,
+    positionLabel: position === 'top-left' ? '左上角' : '右上角',
     version: APP_VERSION,
   };
 }
@@ -1838,6 +1885,30 @@ async function handleApi(req, res, url) {
 
   if (p === '/api/status') {
     return sendJson(res, 200, statusPayload());
+  }
+
+  if (p === '/api/mini') {
+    return sendJson(res, 200, {
+      version: APP_VERSION,
+      scanning: phase === 'scanning',
+      drives: drives.map((d) => ({
+        letter: d.letter,
+        root: d.root,
+        removable: !!d.removable,
+        volumeName: d.volumeName || '',
+        total: d.total,
+        free: d.free,
+        files: d.files,
+        bytes: d.bytes,
+        state: d.state,
+      })),
+    });
+  }
+
+  if (p === '/api/ui-mode') {
+    const requested = url.searchParams.get('mode') || (req.method === 'POST' ? await readJsonBody(req).then((b) => b && b.mode).catch(() => null) : null);
+    const mode = setUiMode(requested);
+    return sendJson(res, 200, { ok: true, mode });
   }
 
   if (p === '/api/dir') {
@@ -2061,7 +2132,13 @@ function appMemoryUsed() {
     if (req.method === 'POST') {
       try {
         const body = await readJsonBody(req);
-        return sendJson(res, 200, setAutostart(!!body.enabled));
+        if (Object.prototype.hasOwnProperty.call(body, 'position')) {
+          setAutostartPosition(body.position);
+        }
+        if (Object.prototype.hasOwnProperty.call(body, 'enabled')) {
+          setAutostart(!!body.enabled);
+        }
+        return sendJson(res, 200, autostartInfo());
       } catch (err) {
         return sendJson(res, err.status || 500, { error: err.message });
       }
@@ -2383,18 +2460,19 @@ while ($true) {
 `;
 
 function startProcessSampler() {
-  if (procChild || procStopping) return;
+  if (procChild || procStopping || !processSamplerAllowed || uiMode !== 'normal') return;
   if (!IS_WIN) {
     procSnapshot.error = 'Linux 暂不支持逐进程内存排行';
     procSnapshot.at = Date.now();
     return;
   }
   try {
-    procChild = spawn(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', PROC_SCRIPT],
-      { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }
-    );
+    const useNative = !nativeSamplerFailed && fs.existsSync(NATIVE_SAMPLER);
+    const command = useNative ? NATIVE_SAMPLER : 'powershell.exe';
+    const args = useNative
+      ? [String(process.pid)]
+      : ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', PROC_SCRIPT];
+    procChild = spawn(command, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
     let buf = '';
     procChild.stdout.setEncoding('utf8');
     procChild.stdout.on('data', (chunk) => {
@@ -2411,15 +2489,17 @@ function startProcessSampler() {
       if (buf.length > 4 * 1024 * 1024) buf = '';
     });
     procChild.on('error', () => {
+      if (useNative) nativeSamplerFailed = true;
       procChild = null;
-      if (!procStopping) {
+      if (!procStopping && processSamplerAllowed && uiMode === 'normal') {
         clearTimeout(procRestartTimer);
         procRestartTimer = setTimeout(startProcessSampler, 3000);
       }
     });
-    procChild.on('exit', () => {
+    procChild.on('exit', (code) => {
+      if (useNative && code && code !== 0) nativeSamplerFailed = true;
       procChild = null;
-      if (!procStopping) {
+      if (!procStopping && processSamplerAllowed && uiMode === 'normal') {
         clearTimeout(procRestartTimer);
         procRestartTimer = setTimeout(startProcessSampler, 3000);
       }
@@ -2431,13 +2511,49 @@ function startProcessSampler() {
   }
 }
 
+function stopProcessSampler() {
+  processSamplerAllowed = false;
+  if (procRestartTimer) {
+    clearTimeout(procRestartTimer);
+    procRestartTimer = null;
+  }
+  const child = procChild;
+  procChild = null;
+  if (child) {
+    try {
+      child.kill();
+    } catch {}
+  }
+}
+
+function setUiMode(requested) {
+  const mode = requested === 'normal' ? 'normal' : requested === 'mini' ? 'mini' : uiMode;
+  if (mode === 'normal') {
+    uiMode = 'normal';
+    if (!networkTimer && !procStopping) {
+      sampleNetwork();
+      networkTimer = setInterval(sampleNetwork, 1000);
+    }
+    processSamplerAllowed = true;
+    startProcessSampler();
+  } else {
+    uiMode = 'mini';
+    if (networkTimer) {
+      clearInterval(networkTimer);
+      networkTimer = null;
+    }
+    stopProcessSampler();
+  }
+  return uiMode;
+}
+
 function updateProcessSnapshot(obj) {
   if (!obj || !Array.isArray(obj.procs)) return;
   const now = Number(obj.t) || Date.now();
   const selfPid = Number(obj.self) || 0;
   const seen = new Set();
   const list = [];
-  const groupNames = new Set(['filescope', 'node', 'msedgewebview2']);
+  const groupNames = new Set(['filescope', 'node', 'msedgewebview2', 'filescopesampler']);
   let groupWs = 0;
   const byPid = new Map();
   for (const p of obj.procs) {
@@ -2556,13 +2672,11 @@ function processPayload() {
 }
 
 function startBackgroundJobs() {
-  sampleNetwork();
-  setInterval(sampleNetwork, 1000);
-  startProcessSampler();
   setInterval(checkDriveChanges, 5000);
 
   setInterval(() => {
     if (!sseClients.size) return;
+    if (uiMode === 'mini') return;
     broadcast('status', statusPayload());
   }, 1000);
 
